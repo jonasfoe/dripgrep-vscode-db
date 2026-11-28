@@ -1,0 +1,178 @@
+{
+  "name": "dripdb",
+  "displayName": "DripDB — Database Connections for DripGrep & DripView",
+  "description": "Manage MySQL connections securely and search/browse live databases inside DripGrep and DripView",
+  "version": "0.1.0",
+  "publisher": "dripgrep",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jonasfoe/dripgrep-vscode-db"
+  },
+  "homepage": "https://github.com/jonasfoe/dripgrep-vscode-db#readme",
+  "bugs": {
+    "url": "https://github.com/jonasfoe/dripgrep-vscode-db/issues"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other",
+    "Data Science"
+  ],
+  "keywords": [
+    "mysql",
+    "database",
+    "dripgrep",
+    "dripview",
+    "data search",
+    "sql",
+    "explorer"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "dataSearchSource": {
+    "version": 1,
+    "label": "Databases (MySQL)",
+    "addCommand": "dripgrepDb.addConnection",
+    "manageCommand": "dripgrepDb.manageConnections"
+  },
+  "dataConnectionProvider": {
+    "version": 1,
+    "schemes": [
+      "dripdb"
+    ]
+  },
+  "activationEvents": [
+    "onView:dripgrepDb.connectionsView",
+    "onCommand:dripgrepDb.addConnection",
+    "onCommand:dripgrepDb.manageConnections",
+    "onCommand:dripgrepDb.openInDripView",
+    "onCommand:dripgrepDb.testConnection",
+    "onCommand:dripgrepDb.deleteConnection",
+    "onCommand:dripgrepDb.refreshSchema"
+  ],
+  "contributes": {
+    "views": {
+      "explorer": [
+        {
+          "id": "dripgrepDb.connectionsView",
+          "name": "DripDB Connections"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "dripgrepDb.addConnection",
+        "title": "DripDB: Add MySQL Connection",
+        "icon": "$(add)"
+      },
+      {
+        "command": "dripgrepDb.manageConnections",
+        "title": "DripDB: Manage Connections"
+      },
+      {
+        "command": "dripgrepDb.openInDripView",
+        "title": "Open in DripView",
+        "icon": "$(table)"
+      },
+      {
+        "command": "dripgrepDb.testConnection",
+        "title": "Test Connection"
+      },
+      {
+        "command": "dripgrepDb.deleteConnection",
+        "title": "Delete Connection"
+      },
+      {
+        "command": "dripgrepDb.refreshSchema",
+        "title": "Refresh Schema",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "dripgrepDb.addConnection",
+          "when": "view == dripgrepDb.connectionsView",
+          "group": "navigation"
+        },
+        {
+          "command": "dripgrepDb.refreshSchema",
+          "when": "view == dripgrepDb.connectionsView",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "dripgrepDb.openInDripView",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == table)",
+          "group": "inline"
+        },
+        {
+          "command": "dripgrepDb.testConnection",
+          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.refreshSchema",
+          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.deleteConnection",
+          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "group": "9_delete"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DripDB",
+      "properties": {
+        "dripgrepDb.queryTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 500,
+          "description": "Statement execution timeout in milliseconds for live database queries (MAX_EXECUTION_TIME)."
+        },
+        "dripgrepDb.indexedColumnsOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, Col : Value searches skip columns that do not lead a database index."
+        },
+        "dripgrepDb.maxUnindexedTableRows": {
+          "type": "number",
+          "default": 500000,
+          "minimum": 0,
+          "description": "Skip unindexed columns on tables whose estimated row count exceeds this threshold (0 disables the limit)."
+        },
+        "dripgrepDb.maxMatchesPerTable": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "description": "Maximum matched rows returned per table/column query in Col : Value mode."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "package": "npm run build && vsce package",
+    "vscode:prepublish": "node esbuild.config.js --production"
+  },
+  "dependencies": {
+    "mysql2": "^3.11.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.100.0",
+    "@vscode/vsce": "^3.3.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

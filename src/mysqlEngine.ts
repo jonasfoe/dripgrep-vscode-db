@@ -360,6 +360,13 @@ export class MysqlEngine {
     emit: (events: SearchEvent[]) => void,
     isCancelled: () => boolean
   ): Promise<void> {
+    if (
+      query.mode === "pattern" &&
+      (query.scope === "values" || query.scope === "metadata")
+    ) {
+      return;
+    }
+
     const uri = formatDripDbUri(params.dialect, params.id);
     emit([
       {
@@ -380,84 +387,73 @@ export class MysqlEngine {
       if (isCancelled()) return;
 
       if (query.mode === "pattern") {
-        if (query.scope === "values" || query.scope === "metadata") {
-          emit([
-            {
-              type: "warning",
-              path: uri,
-              message:
-                "Live MySQL connections search schema in Text/Regex mode; switch to Col : Value to query row values.",
-            },
-          ]);
-        } else {
-          const catalog = await this.loadCatalog(params);
-          if (isCancelled()) return;
+        const catalog = await this.loadCatalog(params);
+        if (isCancelled()) return;
 
-          const trimmedPattern = query.pattern.trim();
-          const browseAll =
-            query.scope === "schema" &&
-            (trimmedPattern === "" ||
-              (query.useRegex &&
-                (trimmedPattern === "." || trimmedPattern === ".*")));
+        const trimmedPattern = query.pattern.trim();
+        const browseAll =
+          query.scope === "schema" &&
+          (trimmedPattern === "" ||
+            (query.useRegex &&
+              (trimmedPattern === "." || trimmedPattern === ".*")));
 
-          const limit = browseAll
-            ? Math.max(query.maxMatchesPerSource, 1000)
-            : Math.max(query.maxMatchesPerSource, 1);
+        const limit = browseAll
+          ? Math.max(query.maxMatchesPerSource, 1000)
+          : Math.max(query.maxMatchesPerSource, 1);
 
-          const batch: SearchEvent[] = [];
-          for (const table of catalog.tables) {
-            if (isCancelled() || schemaMatches >= limit) break;
-            const tableSpans = browseAll
-              ? []
-              : findUtf8Spans(
-                  table.name,
-                  query.pattern,
-                  query.useRegex,
-                  query.matchCase
-                );
-
-            for (const col of table.columns) {
-              if (isCancelled() || schemaMatches >= limit) break;
-              if (!columnAllowed(col.column, query.columns)) continue;
-              columnsScanned += 1;
-
-              if (browseAll) {
-                batch.push({
-                  type: "match",
-                  path: uri,
-                  table: table.name,
-                  kind: "schema",
-                  column: col.column,
-                  data_type: col.columnType || col.dataType,
-                  spans: [],
-                });
-                schemaMatches += 1;
-                continue;
-              }
-
-              const colSpans = findUtf8Spans(
-                col.column,
+        const batch: SearchEvent[] = [];
+        for (const table of catalog.tables) {
+          if (isCancelled() || schemaMatches >= limit) break;
+          const tableSpans = browseAll
+            ? []
+            : findUtf8Spans(
+                table.name,
                 query.pattern,
                 query.useRegex,
                 query.matchCase
               );
-              if (colSpans.length > 0 || tableSpans.length > 0) {
-                batch.push({
-                  type: "match",
-                  path: uri,
-                  table: table.name,
-                  kind: "schema",
-                  column: col.column,
-                  data_type: col.columnType || col.dataType,
-                  spans: colSpans,
-                });
-                schemaMatches += 1;
-              }
+
+          for (const col of table.columns) {
+            if (isCancelled() || schemaMatches >= limit) break;
+            if (!columnAllowed(col.column, query.columns)) continue;
+            columnsScanned += 1;
+
+            if (browseAll) {
+              batch.push({
+                type: "match",
+                path: uri,
+                table: table.name,
+                kind: "schema",
+                column: col.column,
+                data_type: col.columnType || col.dataType,
+                spans: [],
+              });
+              schemaMatches += 1;
+              continue;
+            }
+
+            const colSpans = findUtf8Spans(
+              col.column,
+              query.pattern,
+              query.useRegex,
+              query.matchCase
+            );
+            if (colSpans.length > 0 || tableSpans.length > 0) {
+              batch.push({
+                type: "match",
+                path: uri,
+                table: table.name,
+                kind: "schema",
+                column: col.column,
+                data_type: col.columnType || col.dataType,
+                spans: colSpans,
+              });
+              schemaMatches += 1;
             }
           }
-          if (batch.length > 0 && !isCancelled()) {
-            emit(batch);
-          }
+        }
+        if (batch.length > 0 && !isCancelled()) {
+          emit(batch);
         }
       } else {
         // Col : Value mode

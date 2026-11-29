@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+  mysql-integration:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: chinook
+          MYSQL_USER: test
+          MYSQL_PASSWORD: test
+        ports:
+          - "3306:3306"
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run build
+      - run: node test/seed-ci-mysql.mjs
+        env:
+          DRIPGREP_TEST_MYSQL_HOST: 127.0.0.1
+          DRIPGREP_TEST_MYSQL_PORT: 3306
+          DRIPGREP_TEST_MYSQL_DB: chinook
+          DRIPGREP_TEST_MYSQL_USER: test
+          DRIPGREP_TEST_MYSQL_PASSWORD: test
+      - run: npm test
+        env:
+          DRIPGREP_TEST_MYSQL_HOST: 127.0.0.1
+          DRIPGREP_TEST_MYSQL_PORT: 3306
+          DRIPGREP_TEST_MYSQL_DB: chinook
+          DRIPGREP_TEST_MYSQL_USER: test
+          DRIPGREP_TEST_MYSQL_PASSWORD: test

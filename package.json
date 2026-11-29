@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "dripgrep",
   "license": "MIT",
+  "icon": "images/icon.png",
   "repository": {
     "type": "git",
     "url": "https://github.com/jonasfoe/dripgrep-vscode-db"

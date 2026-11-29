@@ -1,9 +1,27 @@
 <div align="center">
+  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep-vscode-db/main/images/icon.png" alt="DripDB logo" width="80" />
   <h1>DripDB — Database Connections for DripGrep &amp; DripView (<code>dripgrep.dripdb</code>)</h1>
   <p>
     Securely store MySQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.
   </p>
+  <p>
+    <img src="https://img.shields.io/badge/MySQL-4479A1?style=flat-square" alt="MySQL" />
+    <img src="https://img.shields.io/badge/DripGrep_Search-06B6D4?style=flat-square" alt="DripGrep Integration" />
+    <img src="https://img.shields.io/badge/DripView_Viewer-8B5CF6?style=flat-square" alt="DripView Integration" />
+    <a href="#ai-native-development">
+      <img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" />
+    </a>
+  </p>
 </div>
+
+<p align="center">
+  <img src="images/screenshot-dripdb.png" alt="DripDB Connections in VSCodium (placeholder 1280x720)" width="860" />
+  <br />
+  <sub><em>Placeholder (1280×720, 16:9) — Full VSCodium window with DripDB Connections &amp; Formats ▾ MySQL toggle highlighted and companion panes dimmed.</em></sub>
+</p>
 
 ## Features
 
@@ -35,6 +53,17 @@ To run the optional live MySQL integration test (e.g., against Chinook):
 DRIPGREP_TEST_MYSQL_HOST=127.0.0.1 DRIPGREP_TEST_MYSQL_DB=chinook DRIPGREP_TEST_MYSQL_USER=test DRIPGREP_TEST_MYSQL_PASSWORD=test npm test
 ```
 
-## License
+## AI-Native Development
 
-MIT — see [LICENSE](LICENSE).
+This project is built using an **AI-native workflow**: AI coding agents write a large share of the implementation, while architecture, design decisions, review, and automated verification are human-directed. Every change is still expected to meet normal engineering standards — clean architecture, strict typing, tests, and real verification against actual databases.
+
+**Contributions:** AI-assisted PRs and issues are explicitly welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)). The bar is the same regardless of how the code was written: keep changes focused, make sure tests and checks pass, and be able to explain and stand behind what you submit.
+
+If you prefer software developed strictly without AI assistance, this probably isn't the project for you — no hard feelings.
+
+## Acknowledgments & Licenses
+
+- **[mysql2](https://github.com/sidorares/node-mysql2)** — MySQL client driver for Node.js (`MIT`).
+- **[DripGrep](https://github.com/jonasfoe/dripgrep-vscode)** & **[DripView](https://github.com/jonasfoe/dripview)** — Companion search and viewer extensions.
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

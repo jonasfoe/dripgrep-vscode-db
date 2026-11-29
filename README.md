@@ -23,6 +23,17 @@
   <sub><em>Placeholder (1280×720, 16:9) — Full VSCodium window with DripDB Connections &amp; Formats ▾ MySQL toggle highlighted and companion panes dimmed.</em></sub>
 </p>
 
+<details>
+<summary><strong>▶ Watch the 90-second ecosystem walkthrough (DripGrep + DripView + DripDB)</strong></summary>
+
+<p align="center">
+  <img src="images/video-placeholder.png" alt="90-second ecosystem walkthrough video placeholder (1280x720)" width="780" />
+  <br />
+  <sub><em>Video placeholder (1280×720, 16:9) — Expandable so it adds zero clutter above the fold. Before release, swap in a clickable play-poster thumbnail linking to the hosted walkthrough video (works on GitHub, VS Code Marketplace, and Open VSX).</em></sub>
+</p>
+
+</details>
+
 ## Features
 
 - **Single shared connection store** — Add and test MySQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.

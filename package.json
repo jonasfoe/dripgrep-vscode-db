@@ -1,7 +1,7 @@
 {
   "name": "dripdb",
   "displayName": "DripDB — Database Connections for DripGrep & DripView",
-  "description": "Manage MySQL connections securely and search/browse live databases inside DripGrep and DripView",
+  "description": "Manage MySQL and PostgreSQL connections securely and search/browse live databases inside DripGrep and DripView",
   "version": "0.1.0",
   "publisher": "dripgrep",
   "license": "MIT",
@@ -23,6 +23,8 @@
   ],
   "keywords": [
     "mysql",
+    "postgres",
+    "postgresql",
     "database",
     "dripgrep",
     "dripview",
@@ -36,7 +38,7 @@
   ],
   "dataSearchSource": {
     "version": 1,
-    "label": "Databases (MySQL)",
+    "label": "Databases (MySQL / Postgres)",
     "addCommand": "dripgrepDb.addConnection",
     "manageCommand": "dripgrepDb.manageConnections"
   },
@@ -67,7 +69,7 @@
     "commands": [
       {
         "command": "dripgrepDb.addConnection",
-        "title": "DripDB: Add MySQL Connection",
+        "title": "DripDB: Add Database Connection",
         "icon": "$(add)"
       },
       {
@@ -136,7 +138,7 @@
           "type": "number",
           "default": 5000,
           "minimum": 500,
-          "description": "Statement execution timeout in milliseconds for live database queries (MAX_EXECUTION_TIME)."
+          "description": "Statement execution timeout in milliseconds for live database queries (MySQL MAX_EXECUTION_TIME / PostgreSQL statement_timeout)."
         },
         "dripgrepDb.indexedColumnsOnly": {
           "type": "boolean",
@@ -154,6 +156,16 @@
           "default": 100,
           "minimum": 1,
           "description": "Maximum matched rows returned per table/column query in Col : Value mode."
+        },
+        "dripgrepDb.trustedCredentialExtensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "dripgrep.dripview"
+          ],
+          "description": "Extension IDs permitted to receive database credentials via push handoff (used by DripView for DuckDB ATTACH). Clear this list to restrict DripView to proxy-only read-only queries without sharing passwords."
         }
       }
     }
@@ -167,10 +179,12 @@
     "vscode:prepublish": "node esbuild.config.js --production"
   },
   "dependencies": {
-    "mysql2": "^3.11.4"
+    "mysql2": "^3.11.4",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
     "@types/vscode": "^1.100.0",
     "@vscode/vsce": "^3.3.0",
     "esbuild": "^0.25.0",

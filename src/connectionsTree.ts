@@ -2,13 +2,24 @@ import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
 import { formatDripDbUri } from "./glob";
 import { MysqlEngine } from "./mysqlEngine";
-import type { CatalogColumn, CatalogTable, ConnectionMetadata } from "./types";
+import { PostgresEngine } from "./postgresEngine";
+import type {
+  CatalogColumn,
+  CatalogInfo,
+  CatalogTable,
+  ConnectionMetadata,
+  DbDialect,
+} from "./types";
 
 export type DbTreeNode =
   | { kind: "connection"; conn: ConnectionMetadata }
   | { kind: "table"; conn: ConnectionMetadata; table: CatalogTable }
   | { kind: "column"; conn: ConnectionMetadata; table: CatalogTable; col: CatalogColumn }
   | { kind: "error"; conn: ConnectionMetadata; message: string };
+
+function dialectLabel(dialect: DbDialect): string {
+  return dialect === "postgres" ? "PostgreSQL" : "MySQL";
+}
 
 export class ConnectionsTreeProvider
   implements vscode.TreeDataProvider<DbTreeNode>, vscode.Disposable
@@ -21,7 +32,8 @@ export class ConnectionsTreeProvider
 
   constructor(
     private readonly store: ConnectionStore,
-    private readonly engine: MysqlEngine
+    private readonly mysqlEngine: MysqlEngine,
+    private readonly postgresEngine: PostgresEngine
   ) {
     this.sub = this.store.onDidChange(() => this.refresh());
   }
@@ -39,7 +51,7 @@ export class ConnectionsTreeProvider
       item.id = `conn:${node.conn.id}`;
       item.contextValue = "connection";
       item.description = `${node.conn.user}@${node.conn.host}:${node.conn.port}/${node.conn.database}`;
-      item.tooltip = `MySQL (${item.description})`;
+      item.tooltip = `${dialectLabel(node.conn.dialect)} (${item.description})`;
       item.iconPath = new vscode.ThemeIcon("database");
       return item;
     }
@@ -97,7 +109,10 @@ export class ConnectionsTreeProvider
       try {
         const params = await this.store.getWithSecret(element.conn.id);
         if (!params) return [];
-        const catalog = await this.engine.loadCatalog(params);
+        const catalog: CatalogInfo =
+          params.dialect === "postgres"
+            ? await this.postgresEngine.loadCatalog(params)
+            : await this.mysqlEngine.loadCatalog(params);
         return catalog.tables.map((table) => ({
           kind: "table",
           conn: element.conn,

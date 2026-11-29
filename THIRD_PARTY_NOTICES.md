@@ -21,3 +21,23 @@
 * **`named-placeholders`** — MIT License
 * **`safer-buffer`** — MIT License
 * **`sql-escaper`** — MIT License
+
+---
+
+## `pg` (`node-postgres`) and Bundled Runtime Dependencies
+
+* **License:** MIT License
+* **Copyright:** Copyright (c) 2010-2026 Brian Carlson
+* **Source:** https://github.com/brianc/node-postgres
+
+### Bundled Runtime Dependencies
+
+* **`pg-connection-string`** — MIT License
+* **`pg-pool`** — MIT License
+* **`pg-protocol`** — MIT License
+* **`pg-types`** — MIT License
+* **`pgpass`** — MIT License
+* **`postgres-array`** — MIT License
+* **`postgres-bytea`** — MIT License
+* **`postgres-date`** — MIT License
+* **`postgres-interval`** — MIT License

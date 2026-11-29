@@ -20,6 +20,7 @@ import type {
   RemoteColumnInfo,
   RemoteQueryResult,
   RemoteSchemaInfo,
+  RemoteWhereFilter,
   SearchEvent,
   SslMode,
 } from "./types";
@@ -150,38 +151,197 @@ function extractColumns(fields: mysql.FieldPacket[]): RemoteColumnInfo[] {
   }));
 }
 
+const ALLOWED_READ_ONLY_LEADING_KEYWORDS = new Set([
+  "SELECT",
+  "WITH",
+  "SHOW",
+  "DESCRIBE",
+  "DESC",
+  "EXPLAIN",
+  "VALUES",
+]);
+
+const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "CREATE",
+  "DROP",
+  "ALTER",
+  "TRUNCATE",
+  "COPY",
+  "GRANT",
+  "REVOKE",
+  "COMMIT",
+  "ROLLBACK",
+  "START",
+  "BEGIN",
+  "SAVEPOINT",
+  "CALL",
+  "DO",
+  "LOCK",
+  "SET",
+  "RESET",
+  "LOAD",
+  "INTO",
+]);
+
+type SqlToken =
+  | { kind: "word"; value: string }
+  | { kind: "punct"; value: ";" | "(" | ")" | "." }
+  | { kind: "other" };
+
 /**
- * Strip leading SQL comments and whitespace to verify a query is strictly read-only.
+ * Validate that a SQL string is a single strictly read-only statement (no
+ * `;`-separated multi-statement batches, writes, DDL, or transaction escapes).
  */
 export function isReadOnlySql(sql: string): boolean {
-  let s = sql.trimStart();
-  while (true) {
-    if (s.startsWith("--") || s.startsWith("#")) {
-      const nl = s.indexOf("\n");
-      if (nl === -1) return false;
-      s = s.slice(nl + 1).trimStart();
-    } else if (s.startsWith("/*")) {
-      const end = s.indexOf("*/");
-      if (end === -1) return false;
-      s = s.slice(end + 2).trimStart();
-    } else {
-      break;
+  if (typeof sql !== "string" || sql.trim().length === 0) {
+    return false;
+  }
+
+  const tokens: SqlToken[] = [];
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+
+    if ((ch === "-" && sql[i + 1] === "-") || ch === "#") {
+      i += ch === "#" ? 1 : 2;
+      while (i < len && sql[i] !== "\n") {
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "*" && sql[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return false;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      if (!closed) return false;
+      tokens.push({ kind: "other" });
+      continue;
+    }
+
+    if (ch === ";" || ch === "(" || ch === ")" || ch === ".") {
+      tokens.push({ kind: "punct", value: ch });
+      i++;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < len && /[A-Za-z0-9_$]/.test(sql[end])) {
+        end++;
+      }
+      tokens.push({ kind: "word", value: sql.slice(i, end).toUpperCase() });
+      i = end;
+      continue;
+    }
+
+    i++;
+    tokens.push({ kind: "other" });
+  }
+
+  if (tokens.length === 0) return false;
+
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok.kind === "punct" && tok.value === ";" && t < tokens.length - 1) {
+      return false;
     }
   }
-  while (s.startsWith("(")) {
-    s = s.slice(1).trimStart();
+
+  const last = tokens[tokens.length - 1];
+  const effective =
+    last.kind === "punct" && last.value === ";" ? tokens.slice(0, -1) : tokens;
+  if (effective.length === 0) return false;
+
+  for (let t = 0; t < effective.length; t++) {
+    const tok = effective[t];
+    if (tok.kind !== "word") continue;
+    const prev = t > 0 ? effective[t - 1] : undefined;
+    if (prev && prev.kind === "punct" && prev.value === ".") {
+      continue;
+    }
+    if (FORBIDDEN_READ_ONLY_KEYWORDS.has(tok.value)) {
+      return false;
+    }
   }
-  const kwMatch = /^([a-zA-Z]+)/.exec(s);
-  if (!kwMatch) return false;
-  const kw = kwMatch[1].toUpperCase();
+
+  let idx = 0;
+  const skipLeadingParens = () => {
+    while (idx < effective.length) {
+      const cur = effective[idx];
+      if (cur.kind === "punct" && cur.value === "(") idx++;
+      else break;
+    }
+  };
+
+  skipLeadingParens();
+  if (idx >= effective.length) return false;
+
+  let first = effective[idx];
+  if (first.kind === "word" && first.value === "EXPLAIN") {
+    idx++;
+    const maybeAnalyze = effective[idx];
+    if (maybeAnalyze?.kind === "word" && maybeAnalyze.value === "ANALYZE") {
+      idx++;
+    }
+    const maybeOpen = effective[idx];
+    if (maybeOpen?.kind === "punct" && maybeOpen.value === "(") {
+      let depth = 1;
+      idx++;
+      while (idx < effective.length && depth > 0) {
+        const cur = effective[idx];
+        if (cur.kind === "punct" && cur.value === "(") depth++;
+        else if (cur.kind === "punct" && cur.value === ")") depth--;
+        idx++;
+      }
+    }
+    skipLeadingParens();
+    if (idx >= effective.length) return false;
+    first = effective[idx];
+  }
+
   return (
-    kw === "SELECT" ||
-    kw === "WITH" ||
-    kw === "SHOW" ||
-    kw === "DESCRIBE" ||
-    kw === "DESC" ||
-    kw === "EXPLAIN" ||
-    kw === "VALUES"
+    first.kind === "word" &&
+    ALLOWED_READ_ONLY_LEADING_KEYWORDS.has(first.value)
   );
 }
 
@@ -660,7 +820,8 @@ export class MysqlEngine {
     pageSize: number,
     sortCol?: string,
     sortDir?: "ASC" | "DESC",
-    timeoutMs = 5000
+    timeoutMs = 5000,
+    where?: RemoteWhereFilter
   ): Promise<RemoteQueryResult> {
     const catalog = await this.loadCatalog(params);
     const tableInfo = catalog.tables.find((t) => t.name === table);
@@ -669,6 +830,43 @@ export class MysqlEngine {
     }
 
     const qTable = quoteMysqlIdent(tableInfo.name);
+    let whereClause = "";
+    let whereValues: unknown[] = [];
+    let caseSensitiveStringColIdx = -1;
+
+    if (where) {
+      const colIdx = tableInfo.columns.findIndex(
+        (c) =>
+          c.column === where.column ||
+          c.column.toLowerCase() === where.column.toLowerCase()
+      );
+      if (colIdx === -1) {
+        throw new Error(
+          `Unknown filter column '${where.column}' on table '${table}'.`
+        );
+      }
+      const colInfo = tableInfo.columns[colIdx];
+      const colKind = classifyMysqlType(colInfo.dataType, colInfo.columnType);
+      const pred = buildWherePredicate(where.value, colKind);
+      if (pred.skip) {
+        return {
+          columns: tableInfo.columns.map((c) => ({
+            name: c.column,
+            type: c.columnType || c.dataType,
+          })),
+          rows: [],
+          totalRows: 0,
+          timeMs: 0,
+        };
+      }
+      const escapeClause = pred.op === "LIKE" ? " ESCAPE '\\\\'" : "";
+      whereClause = ` WHERE ${quoteMysqlIdent(colInfo.column)} ${pred.op} ?${escapeClause}`;
+      whereValues = [pred.param];
+      if (where.matchCase && pred.isString) {
+        caseSensitiveStringColIdx = colIdx;
+      }
+    }
+
     let orderClause = "";
     if (sortCol) {
       const validCol = tableInfo.columns.find((c) => c.column === sortCol);
@@ -687,23 +885,66 @@ export class MysqlEngine {
     const start = performance.now();
 
     const [rows, fields] = await pool.query<mysql.RowDataPacket[]>({
-      sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ * FROM ${qTable}${orderClause} LIMIT ? OFFSET ?`,
-      values: [safeSize, offset],
+      sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ * FROM ${qTable}${whereClause}${orderClause} LIMIT ? OFFSET ?`,
+      values: [...whereValues, safeSize, offset],
       rowsAsArray: true,
       timeout: timeoutMs + 1000,
     });
 
-    let totalRows = tableInfo.estimatedRows;
-    try {
-      const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
-        sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}`,
-        timeout: timeoutMs + 1000,
-      });
-      totalRows = Number(cntRows[0]?.cnt ?? totalRows);
-    } catch {
-      // Keep estimated row count if exact COUNT(*) times out on large tables.
+    const rawArrayRows = rows as unknown as unknown[][];
+    const filteredRawRows =
+      caseSensitiveStringColIdx >= 0 && where
+        ? rawArrayRows.filter((r) =>
+            matchesWhereCaseSensitive(
+              formatMatchValue(r[caseSensitiveStringColIdx]),
+              where.value
+            )
+          )
+        : rawArrayRows;
+
+    let totalRows = where ? filteredRawRows.length : tableInfo.estimatedRows;
+    if (caseSensitiveStringColIdx < 0) {
+      try {
+        const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
+          sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}${whereClause}`,
+          values: whereValues,
+          timeout: timeoutMs + 1000,
+        });
+        totalRows = Number(cntRows[0]?.cnt ?? totalRows);
+      } catch {
+        // Keep fallback row count if COUNT(*) times out on large tables.
+      }
     }
 
+    const timeMs = Math.round(performance.now() - start);
+    const arrayRows = filteredRawRows.map((r) => r.map(sanitizeCellValue));
+
+    return {
+      columns: extractColumns(fields),
+      rows: arrayRows,
+      totalRows,
+      timeMs,
+    };
+  }
+
+  public async describeTable(
+    params: MysqlConnectionParams,
+    table: string,
+    timeoutMs = 5000
+  ): Promise<RemoteQueryResult> {
+    const catalog = await this.loadCatalog(params);
+    const tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+
+    const pool = this.getPool(params);
+    const start = performance.now();
+    const [rows, fields] = await pool.query<mysql.RowDataPacket[]>({
+      sql: `DESCRIBE ${quoteMysqlIdent(tableInfo.name)}`,
+      rowsAsArray: true,
+      timeout: timeoutMs + 1000,
+    });
     const timeMs = Math.round(performance.now() - start);
     const arrayRows = (rows as unknown as unknown[][]).map((r) =>
       r.map(sanitizeCellValue)
@@ -712,7 +953,7 @@ export class MysqlEngine {
     return {
       columns: extractColumns(fields),
       rows: arrayRows,
-      totalRows,
+      totalRows: arrayRows.length,
       timeMs,
     };
   }

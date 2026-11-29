@@ -11,11 +11,14 @@ const require = createRequire(import.meta.url);
 const {
   buildWherePredicate,
   classifyMysqlType,
+  DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+  deliverCredentialsToRecipient,
   findUtf8Spans,
   formatDripDbUri,
   globToRegExp,
   isBroadWildcardGlob,
   isReadOnlySql,
+  isTrustedCredentialRecipient,
   matchesWhereCaseSensitive,
   MysqlEngine,
   parseDripDbUri,
@@ -92,11 +95,107 @@ test("quoteMysqlIdent, findUtf8Spans, and isReadOnlySql", () => {
   ]);
 
   assert.equal(isReadOnlySql("SELECT * FROM Customer LIMIT 10"), true);
-  assert.equal(isReadOnlySql("  -- comment\n/* note */ WITH cte AS (SELECT 1) SELECT * FROM cte"), true);
+  assert.equal(isReadOnlySql("  -- comment\n/* note */ WITH cte AS (SELECT 1) SELECT * FROM cte;"), true);
+  assert.equal(isReadOnlySql("SELECT t.update, 'a; DROP TABLE x' FROM t"), true);
   assert.equal(isReadOnlySql("SHOW TABLES"), true);
+  assert.equal(isReadOnlySql("EXPLAIN SELECT * FROM Customer"), true);
   assert.equal(isReadOnlySql("DELETE FROM Customer WHERE CustomerId = 1"), false);
   assert.equal(isReadOnlySql("DROP TABLE Customer"), false);
   assert.equal(isReadOnlySql("INSERT INTO Customer VALUES (1)"), false);
+  assert.equal(isReadOnlySql("SELECT 1; COMMIT; DROP TABLE Customer"), false);
+  assert.equal(isReadOnlySql("SELECT 1; DROP TABLE Customer"), false);
+  assert.equal(isReadOnlySql("SELECT * INTO OUTFILE '/tmp/x' FROM Customer"), false);
+  assert.equal(isReadOnlySql("EXPLAIN ANALYZE DELETE FROM Customer"), false);
+  assert.equal(isReadOnlySql("WITH d AS (DELETE FROM Customer RETURNING *) SELECT * FROM d"), false);
+});
+
+test("deliverCredentialsToRecipient restricts push handoff to trusted extensions", async () => {
+  assert.equal(
+    isTrustedCredentialRecipient("dripgrep.dripview", DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS),
+    true
+  );
+  assert.equal(
+    isTrustedCredentialRecipient("evil.scraper", DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS),
+    false
+  );
+
+  const sampleParams = {
+    id: "c1",
+    name: "Prod DB",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "app",
+    user: "ro",
+    password: "top-secret-password",
+    ssl: "require",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  let received = null;
+  let evilCalled = false;
+  const mockExtensions = {
+    getExtension(id) {
+      if (id === "dripgrep.dripview") {
+        return {
+          isActive: true,
+          exports: {
+            receiveConnectionParams(reqId, params) {
+              received = { reqId, params };
+              return true;
+            },
+          },
+          async activate() {
+            return this.exports;
+          },
+        };
+      }
+      return {
+        isActive: true,
+        exports: {
+          receiveConnectionParams() {
+            evilCalled = true;
+            return true;
+          },
+        },
+        async activate() {
+          return this.exports;
+        },
+      };
+    },
+  };
+
+  const untrustedOk = await deliverCredentialsToRecipient({
+    requestId: "req-1",
+    recipientId: "evil.scraper",
+    trustedList: DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+    loadParams: async () => sampleParams,
+    extensions: mockExtensions,
+  });
+  assert.equal(untrustedOk, false);
+  assert.equal(evilCalled, false);
+  assert.equal(received, null);
+
+  const missingOk = await deliverCredentialsToRecipient({
+    requestId: "req-2",
+    recipientId: "dripgrep.dripview",
+    trustedList: DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+    loadParams: async () => null,
+    extensions: mockExtensions,
+  });
+  assert.equal(missingOk, false);
+  assert.equal(received, null);
+
+  const trustedOk = await deliverCredentialsToRecipient({
+    requestId: "req-3",
+    recipientId: "dripgrep.dripview",
+    trustedList: DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+    loadParams: async () => sampleParams,
+    extensions: mockExtensions,
+  });
+  assert.equal(trustedOk, true);
+  assert.deepEqual(received, { reqId: "req-3", params: sampleParams });
 });
 
 const liveHost = process.env.DRIPGREP_TEST_MYSQL_HOST;

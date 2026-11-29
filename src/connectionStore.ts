@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import type { ConnectionMetadata, MysqlConnectionParams } from "./types";
+import type { ConnectionMetadata, DbConnectionParams } from "./types";
 
 const CONNECTIONS_KEY = "dripgrepDb.connections.v1";
 const SECRET_PREFIX = "dripgrepDb.password.";
@@ -22,9 +22,7 @@ export class ConnectionStore implements vscode.Disposable {
     return this.list().find((c) => c.id === id);
   }
 
-  public async getWithSecret(
-    id: string
-  ): Promise<MysqlConnectionParams | null> {
+  public async getWithSecret(id: string): Promise<DbConnectionParams | null> {
     const meta = this.get(id);
     if (!meta) return null;
     const password =

@@ -2,10 +2,11 @@
   <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep-vscode-db/main/images/icon.png" alt="DripDB logo" width="80" />
   <h1>DripDB — Database Connections for DripGrep &amp; DripView (<code>dripgrep.dripdb</code>)</h1>
   <p>
-    Securely store MySQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.
+    Securely store MySQL and PostgreSQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.
   </p>
   <p>
     <img src="https://img.shields.io/badge/MySQL-4479A1?style=flat-square" alt="MySQL" />
+    <img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/DripGrep_Search-06B6D4?style=flat-square" alt="DripGrep Integration" />
     <img src="https://img.shields.io/badge/DripView_Viewer-8B5CF6?style=flat-square" alt="DripView Integration" />
     <a href="#ai-native-development">
@@ -36,18 +37,19 @@
 
 ## Features
 
-- **Single shared connection store** — Add and test MySQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.
+- **Single shared connection store** — Add and test MySQL and PostgreSQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.
 - **`dataSearchSource` v1 (`dripgrep.dripgrep`)** — Surfaces saved connections in DripGrep's **`Formats ▾`** popout (with per-connection toggles and a `↗` button to open directly in DripView):
   - **`Text / Regex` mode:** Searches cached `INFORMATION_SCHEMA` metadata (`Schema` / `All` scopes) with zero table scans; supports empty / `.` schema browsing across all tables and columns.
-  - **`Col : Value` mode:** Executes read-only, parameterized `WHERE col = ? LIMIT N` (or `LIKE`) queries on Enter with `MAX_EXECUTION_TIME` timeouts, automatic type filtering (skipping incompatible/binary columns), bare-`*` wildcard protection, and optional `dripgrepDb.indexedColumnsOnly` / `dripgrepDb.maxUnindexedTableRows` guardrails.
-- **`dataConnectionProvider` v1 (`dripgrep.dripview`)** — Resolves `dripdb://mysql/<id>` URIs in-process for DripView (supporting DuckDB `ATTACH ... (TYPE MYSQL, READ_ONLY)` with local file joins, plus a native `mysql2` read-only transaction fallback).
+  - **`Col : Value` mode:** Executes read-only, parameterized `WHERE col = ?` / `$1` (or `LIKE`/`ILIKE`) queries on Enter with `MAX_EXECUTION_TIME` / `statement_timeout` timeouts, automatic type filtering (skipping incompatible/binary columns), bare-`*` wildcard protection, and optional `dripgrepDb.indexedColumnsOnly` / `dripgrepDb.maxUnindexedTableRows` guardrails.
+- **`dataConnectionProvider` v1 (`dripgrep.dripview`)** — Resolves `dripdb://mysql/<id>` and `dripdb://postgres/<id>` URIs in-process for DripView via a push-only trusted-recipient credential handoff (`deliverCredentials` → `dripgrep.dripview`, configurable via `dripgrepDb.trustedCredentialExtensions`; passwords are never exposed on a public pull API), plus parameterized native `mysql2` and `pg` read-only fallbacks (`getTableData(..., where)` and `describeTable`).
 
 ## Settings
 
-- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` timeout in ms.
+- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` / `statement_timeout` timeout in ms.
 - `dripgrepDb.indexedColumnsOnly` (default `false`) — Skip unindexed columns in `Col : Value` searches.
 - `dripgrepDb.maxUnindexedTableRows` (default `500000`) — Skip unindexed columns on large tables (`0` disables).
 - `dripgrepDb.maxMatchesPerTable` (default `100`) — Max rows returned per table/column query.
+- `dripgrepDb.trustedCredentialExtensions` (default `["dripgrep.dripview"]`) — Extension IDs permitted to receive credentials via push handoff for DuckDB `ATTACH`; clear this list to force proxy-only queries without sharing passwords.
 
 ## Development & Testing
 
@@ -58,10 +60,11 @@ npm run build
 npm test
 ```
 
-To run the optional live MySQL integration test (e.g., against Chinook):
+To run the optional live MySQL or PostgreSQL integration tests (e.g., against Chinook):
 
 ```bash
 DRIPGREP_TEST_MYSQL_HOST=127.0.0.1 DRIPGREP_TEST_MYSQL_DB=chinook DRIPGREP_TEST_MYSQL_USER=test DRIPGREP_TEST_MYSQL_PASSWORD=test npm test
+DRIPGREP_TEST_PG_HOST=127.0.0.1 DRIPGREP_TEST_PG_DB=chinook DRIPGREP_TEST_PG_USER=test DRIPGREP_TEST_PG_PASSWORD=test npm test
 ```
 
 ## AI-Native Development
@@ -75,6 +78,7 @@ If you prefer software developed strictly without AI assistance, this probably i
 ## Acknowledgments & Licenses
 
 - **[mysql2](https://github.com/sidorares/node-mysql2)** — MySQL client driver for Node.js (`MIT`).
+- **[node-postgres (`pg`)](https://github.com/brianc/node-postgres)** — PostgreSQL client driver for Node.js (`MIT`).
 - **[DripGrep](https://github.com/jonasfoe/dripgrep-vscode)** & **[DripView](https://github.com/jonasfoe/dripview)** — Companion search and viewer extensions.
 
 MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

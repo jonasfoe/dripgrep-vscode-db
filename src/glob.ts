@@ -6,6 +6,7 @@ export type ColumnValueKind =
   | "bool"
   | "string"
   | "date"
+  | "uuid"
   | "binary"
   | "other";
 
@@ -28,14 +29,24 @@ export function parseDripDbUri(
   const match = /^dripdb:\/\/([a-z0-9_-]+)\/([^/?#]+)/i.exec(rawUri.trim());
   if (!match) return null;
   const dialect = match[1].toLowerCase();
-  if (dialect !== "mysql") return null;
+  if (dialect !== "mysql" && dialect !== "postgres") return null;
   const id = decodeURIComponent(match[2]);
   if (!id) return null;
-  return { dialect: "mysql", id };
+  return { dialect, id };
 }
 
 export function quoteMysqlIdent(name: string): string {
   return `\`${name.replace(/`/g, "``")}\``;
+}
+
+export function quotePostgresIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+export function quotePostgresTable(schema: string, table: string): string {
+  return schema === "public"
+    ? quotePostgresIdent(table)
+    : `${quotePostgresIdent(schema)}.${quotePostgresIdent(table)}`;
 }
 
 export function escapeRegex(text: string): string {
@@ -141,6 +152,72 @@ export function classifyMysqlType(
   return "other";
 }
 
+export function classifyPostgresType(
+  dataType: string,
+  udtName = ""
+): ColumnValueKind {
+  const dt = dataType.trim().toLowerCase();
+  const udt = udtName.trim().toLowerCase();
+
+  if (dt === "boolean" || udt === "bool") {
+    return "bool";
+  }
+  if (
+    dt === "smallint" ||
+    dt === "integer" ||
+    dt === "bigint" ||
+    udt === "int2" ||
+    udt === "int4" ||
+    udt === "int8" ||
+    udt === "serial" ||
+    udt === "bigserial"
+  ) {
+    return "int";
+  }
+  if (
+    dt === "real" ||
+    dt === "double precision" ||
+    dt === "numeric" ||
+    dt === "decimal" ||
+    dt === "money" ||
+    udt === "float4" ||
+    udt === "float8" ||
+    udt === "numeric"
+  ) {
+    return "float";
+  }
+  if (dt === "uuid" || udt === "uuid") {
+    return "uuid";
+  }
+  if (dt === "bytea" || udt === "bytea") {
+    return "binary";
+  }
+  if (
+    dt === "date" ||
+    dt.startsWith("timestamp") ||
+    dt.startsWith("time")
+  ) {
+    return "date";
+  }
+  if (
+    dt === "character varying" ||
+    dt === "character" ||
+    dt === "text" ||
+    dt === "json" ||
+    dt === "jsonb" ||
+    dt === "xml" ||
+    dt === "user-defined" ||
+    udt === "varchar" ||
+    udt === "bpchar" ||
+    udt === "text" ||
+    udt === "citext" ||
+    udt === "name"
+  ) {
+    return "string";
+  }
+  return "other";
+}
+
 export function globToSqlLike(glob: string): string {
   let out = "";
   for (const ch of glob) {
@@ -161,6 +238,9 @@ export function globToSqlLike(glob: string): string {
   return out;
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function buildWherePredicate(
   rawValue: string,
   colKind: ColumnValueKind
@@ -171,6 +251,13 @@ export function buildWherePredicate(
 
   const trimmed = rawValue.trim();
   const hasGlob = rawValue.includes("*") || rawValue.includes("?");
+
+  if (colKind === "uuid") {
+    if (hasGlob || !UUID_RE.test(trimmed)) {
+      return { skip: true };
+    }
+    return { skip: false, op: "=", param: trimmed.toLowerCase(), isString: false };
+  }
 
   if (colKind === "int") {
     if (hasGlob || !/^-?\d+$/.test(trimmed)) {

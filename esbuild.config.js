@@ -11,7 +11,7 @@ const extensionBuild = {
   platform: "node",
   format: "cjs",
   target: "node20",
-  external: ["vscode"],
+  external: ["vscode", "pg-native"],
   sourcemap: !production,
   minify: production,
 };
@@ -24,6 +24,7 @@ const coreBuild = {
   platform: "node",
   format: "cjs",
   target: "node20",
+  external: ["pg-native"],
   sourcemap: !production,
   minify: production,
 };

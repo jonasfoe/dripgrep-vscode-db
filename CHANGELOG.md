@@ -5,6 +5,16 @@ All notable changes to **DripDB — Database Connections for DripGrep & DripView
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **PostgreSQL support:** Add, test, browse, and search PostgreSQL 14+ connections (`dripdb://postgres/<id>`) alongside MySQL, with `INFORMATION_SCHEMA` / `pg_class` / `pg_index` catalog caching, `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` enforcement, UUID/boolean/numeric type filtering, and `postgres-integration` CI coverage.
+- **Push-only trusted-recipient credential handoff (`deliverCredentials`):** Replaced public `getConnectionParams` credential pull with `deliverCredentials(uri, requestId, recipientExtensionId?)` pushing directly to trusted extensions (`dripgrepDb.trustedCredentialExtensions`, default `["dripgrep.dripview"]`).
+- **Parameterized native `where` & `describeTable`:** Added optional parameterized `where` filtering to `getTableData` and `describeTable(uri, table)` on `dataConnectionProvider` v1 so DripView needs no native MySQL/Postgres SQL builders.
+
+### Fixed
+- **Hardened `isReadOnlySql()`:** Reject `;`-separated multi-statement queries, unclosed literals/comments, `SELECT ... INTO`, and transaction-escape/mutating keywords (`COMMIT`, `ROLLBACK`, `SET`, `CALL`, etc.) in native read-only SQL execution.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

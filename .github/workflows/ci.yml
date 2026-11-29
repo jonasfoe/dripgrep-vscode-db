@@ -71,3 +71,46 @@ jobs:
           DRIPGREP_TEST_MYSQL_DB: chinook
           DRIPGREP_TEST_MYSQL_USER: test
           DRIPGREP_TEST_MYSQL_PASSWORD: test
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: chinook
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U test -d chinook"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run build
+      - run: node test/seed-ci-postgres.mjs
+        env:
+          DRIPGREP_TEST_PG_HOST: 127.0.0.1
+          DRIPGREP_TEST_PG_PORT: 5432
+          DRIPGREP_TEST_PG_DB: chinook
+          DRIPGREP_TEST_PG_USER: test
+          DRIPGREP_TEST_PG_PASSWORD: test
+      - run: npm test
+        env:
+          DRIPGREP_TEST_PG_HOST: 127.0.0.1
+          DRIPGREP_TEST_PG_PORT: 5432
+          DRIPGREP_TEST_PG_DB: chinook
+          DRIPGREP_TEST_PG_USER: test
+          DRIPGREP_TEST_PG_PASSWORD: test

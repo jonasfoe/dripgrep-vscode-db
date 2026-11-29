@@ -1,4 +1,4 @@
-export type DbDialect = "mysql";
+export type DbDialect = "mysql" | "postgres";
 
 export type SslMode = "disable" | "require" | "skip-verify";
 
@@ -14,13 +14,17 @@ export interface ConnectionMetadata {
   defaultEnabled: boolean;
 }
 
-export interface MysqlConnectionParams extends ConnectionMetadata {
+export interface DbConnectionParams extends ConnectionMetadata {
   password: string;
   readOnly: true;
 }
 
+export type MysqlConnectionParams = DbConnectionParams;
+
 export interface CatalogColumn {
   table: string;
+  rawTable?: string;
+  schema?: string;
   column: string;
   dataType: string;
   columnType: string;
@@ -30,6 +34,8 @@ export interface CatalogColumn {
 
 export interface CatalogTable {
   name: string;
+  rawName?: string;
+  schema?: string;
   estimatedRows: number;
   columns: CatalogColumn[];
 }
@@ -56,7 +62,7 @@ export interface FileStats {
 export interface BeginEvent {
   type: "begin";
   path: string;
-  format: "mysql";
+  format: DbDialect;
   displayName?: string;
   displayDetail?: string;
 }
@@ -108,7 +114,7 @@ export interface DataSearchSourceConnection {
   uri: string;
   name: string;
   detail: string;
-  format: "mysql";
+  format: DbDialect;
   defaultEnabled: boolean;
 }
 
@@ -163,9 +169,20 @@ export interface RemoteQueryResult {
   timeMs: number;
 }
 
+export interface RemoteWhereFilter {
+  column: string;
+  value: string;
+  matchCase?: boolean;
+}
+
 export interface DataConnectionProviderApiV1 {
   readonly version: 1;
-  getConnectionParams(uri: string): Promise<MysqlConnectionParams | null>;
+  listConnections?(): Promise<DataSearchSourceConnection[]>;
+  deliverCredentials(
+    uri: string,
+    requestId: string,
+    recipientExtensionId?: string
+  ): Promise<boolean>;
   getSchema(uri: string): Promise<RemoteSchemaInfo>;
   getTableData(
     uri: string,
@@ -173,8 +190,10 @@ export interface DataConnectionProviderApiV1 {
     page: number,
     pageSize: number,
     sortCol?: string,
-    sortDir?: "ASC" | "DESC"
+    sortDir?: "ASC" | "DESC",
+    where?: RemoteWhereFilter
   ): Promise<RemoteQueryResult>;
+  describeTable(uri: string, table: string): Promise<RemoteQueryResult>;
   runReadOnlyQuery(uri: string, sql: string): Promise<RemoteQueryResult>;
 }
 

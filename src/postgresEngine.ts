@@ -1,0 +1,939 @@
+import { Pool, Client, types as pgTypes, type FieldDef } from "pg";
+import {
+  buildWherePredicate,
+  classifyPostgresType,
+  columnAllowed,
+  findUtf8Spans,
+  formatDripDbUri,
+  globToRegExp,
+  isBroadWildcardGlob,
+  quotePostgresIdent,
+  quotePostgresTable,
+  type ColumnValueKind,
+} from "./glob";
+import { isReadOnlySql, type SearchEngineOptions, type TestConnectionResult } from "./mysqlEngine";
+import type {
+  CatalogColumn,
+  CatalogInfo,
+  CatalogTable,
+  DataSearchSourceQuery,
+  DbConnectionParams,
+  RemoteColumnInfo,
+  RemoteQueryResult,
+  RemoteSchemaInfo,
+  RemoteWhereFilter,
+  SearchEvent,
+  SslMode,
+} from "./types";
+
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+const QUERY_CONCURRENCY = 3;
+
+const PRESERVE_TEXT_OIDS = new Set([
+  1082, // date
+  1114, // timestamp
+  1184, // timestamptz
+  1083, // time
+  1266, // timetz
+]);
+
+const CUSTOM_PG_TYPES = {
+  getTypeParser(oid: number, format?: "text" | "binary") {
+    if (format !== "binary" && PRESERVE_TEXT_OIDS.has(oid)) {
+      return (val: string) => val;
+    }
+    return pgTypes.getTypeParser(oid, format);
+  },
+};
+
+const PG_OID_NAMES: Record<number, string> = {
+  16: "BOOL",
+  17: "BYTEA",
+  20: "INT8",
+  21: "INT2",
+  23: "INT4",
+  25: "TEXT",
+  114: "JSON",
+  700: "FLOAT4",
+  701: "FLOAT8",
+  1042: "CHAR",
+  1043: "VARCHAR",
+  1082: "DATE",
+  1083: "TIME",
+  1114: "TIMESTAMP",
+  1184: "TIMESTAMPTZ",
+  1700: "NUMERIC",
+  2950: "UUID",
+  3802: "JSONB",
+};
+
+interface PoolEntry {
+  signature: string;
+  pool: Pool;
+}
+
+function buildSslOption(
+  ssl: SslMode
+): boolean | { rejectUnauthorized: boolean } | undefined {
+  if (ssl === "disable") return undefined;
+  if (ssl === "require") return { rejectUnauthorized: true };
+  return { rejectUnauthorized: false };
+}
+
+function connectionSignature(params: DbConnectionParams): string {
+  return JSON.stringify([
+    params.host,
+    params.port,
+    params.database,
+    params.user,
+    params.password,
+    params.ssl,
+  ]);
+}
+
+function sanitizeCellValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") {
+    return Number.MIN_SAFE_INTEGER <= value && value <= Number.MAX_SAFE_INTEGER
+      ? Number(value)
+      : value.toString();
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (Buffer.isBuffer(value)) {
+    if (value.length <= 64) {
+      return `0x${value.toString("hex")}`;
+    }
+    return `0x${value.subarray(0, 64).toString("hex")}… (${value.length} bytes)`;
+  }
+  if (typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return value;
+}
+
+function formatMatchValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
+    return String(value);
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (Buffer.isBuffer(value)) {
+    return value.toString("utf8");
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function extractColumns(fields: readonly FieldDef[]): RemoteColumnInfo[] {
+  return fields.map((f) => ({
+    name: f.name,
+    type: PG_OID_NAMES[f.dataTypeID] ?? `OID(${f.dataTypeID})`,
+  }));
+}
+
+function buildPgWhereClause(
+  column: string,
+  colKind: ColumnValueKind,
+  op: "=" | "LIKE",
+  rawParam: string | number,
+  matchCase: boolean
+): { clause: string; value: unknown } {
+  const qCol = quotePostgresIdent(column);
+
+  if (
+    colKind === "int" ||
+    colKind === "float" ||
+    colKind === "bool" ||
+    colKind === "uuid"
+  ) {
+    const param = colKind === "bool" ? rawParam === 1 : rawParam;
+    return { clause: `${qCol} = $1`, value: param };
+  }
+
+  if (colKind === "string") {
+    if (op === "LIKE") {
+      const cmp = matchCase ? "LIKE" : "ILIKE";
+      return {
+        clause: `${qCol}::text ${cmp} $1 ESCAPE '\\'`,
+        value: rawParam,
+      };
+    }
+    if (matchCase) {
+      return { clause: `${qCol}::text = $1`, value: rawParam };
+    }
+    return { clause: `LOWER(${qCol}::text) = LOWER($1)`, value: rawParam };
+  }
+
+  if (op === "LIKE") {
+    const cmp = matchCase ? "LIKE" : "ILIKE";
+    return {
+      clause: `${qCol}::text ${cmp} $1 ESCAPE '\\'`,
+      value: rawParam,
+    };
+  }
+  return { clause: `${qCol}::text = $1`, value: String(rawParam) };
+}
+
+function buildPgWhereQuery(
+  schema: string,
+  rawTable: string,
+  column: string,
+  colKind: ColumnValueKind,
+  op: "=" | "LIKE",
+  rawParam: string | number,
+  matchCase: boolean,
+  limit: number
+): { sql: string; values: unknown[] } {
+  const qTable = quotePostgresTable(schema, rawTable);
+  const qCol = quotePostgresIdent(column);
+  const { clause, value } = buildPgWhereClause(
+    column,
+    colKind,
+    op,
+    rawParam,
+    matchCase
+  );
+  return {
+    sql: `SELECT ${qCol} AS __val FROM ${qTable} WHERE ${clause} LIMIT $2`,
+    values: [value, limit],
+  };
+}
+
+export class PostgresEngine {
+  private readonly pools = new Map<string, PoolEntry>();
+  private readonly catalogs = new Map<string, CatalogInfo>();
+
+  private getPool(params: DbConnectionParams): Pool {
+    const sig = connectionSignature(params);
+    const existing = this.pools.get(params.id);
+    if (existing && existing.signature === sig) {
+      return existing.pool;
+    }
+    if (existing) {
+      void existing.pool.end().catch(() => {});
+      this.pools.delete(params.id);
+      this.catalogs.delete(params.id);
+    }
+
+    const pool = new Pool({
+      host: params.host,
+      port: params.port,
+      database: params.database,
+      user: params.user,
+      password: params.password,
+      ssl: buildSslOption(params.ssl),
+      connectionTimeoutMillis: 5000,
+      max: 4,
+      types: CUSTOM_PG_TYPES,
+    });
+    this.pools.set(params.id, { signature: sig, pool });
+    return pool;
+  }
+
+  public invalidateCatalog(id?: string): void {
+    if (id) {
+      this.catalogs.delete(id);
+    } else {
+      this.catalogs.clear();
+    }
+  }
+
+  public async closePool(id: string): Promise<void> {
+    this.catalogs.delete(id);
+    const entry = this.pools.get(id);
+    if (!entry) return;
+    this.pools.delete(id);
+    await entry.pool.end().catch(() => {});
+  }
+
+  public async disposeAll(): Promise<void> {
+    this.catalogs.clear();
+    const entries = [...this.pools.values()];
+    this.pools.clear();
+    await Promise.all(entries.map((e) => e.pool.end().catch(() => {})));
+  }
+
+  public async testConnection(
+    params: DbConnectionParams
+  ): Promise<TestConnectionResult> {
+    const client = new Client({
+      host: params.host,
+      port: params.port,
+      database: params.database,
+      user: params.user,
+      password: params.password,
+      ssl: buildSslOption(params.ssl),
+      connectionTimeoutMillis: 5000,
+    });
+    await client.connect();
+    try {
+      const verRes = await client.query<{ ver: string; db: string }>(
+        "SELECT current_setting('server_version') AS ver, current_database() AS db"
+      );
+      const cntRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+         FROM information_schema.tables
+         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND table_schema !~ '^pg_toast'
+           AND table_type IN ('BASE TABLE', 'VIEW')`
+      );
+      return {
+        version: String(verRes.rows[0]?.ver ?? "unknown"),
+        database: String(verRes.rows[0]?.db ?? params.database),
+        tableCount: Number(cntRes.rows[0]?.cnt ?? 0),
+      };
+    } finally {
+      await client.end().catch(() => {});
+    }
+  }
+
+  public async loadCatalog(
+    params: DbConnectionParams,
+    forceRefresh = false
+  ): Promise<CatalogInfo> {
+    const cached = this.catalogs.get(params.id);
+    if (
+      !forceRefresh &&
+      cached &&
+      cached.database === params.database &&
+      Date.now() - cached.loadedAt < CATALOG_TTL_MS
+    ) {
+      return cached;
+    }
+
+    const pool = this.getPool(params);
+    const [tableRes, colRes, idxRes] = await Promise.all([
+      pool.query<{
+        schema_name: string;
+        table_name: string;
+        est_rows: string;
+      }>(
+        `SELECT n.nspname AS schema_name,
+                c.relname AS table_name,
+                GREATEST(c.reltuples::bigint, 0)::text AS est_rows
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname !~ '^pg_toast'
+         ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END, n.nspname, c.relname`
+      ),
+      pool.query<{
+        schema_name: string;
+        table_name: string;
+        column_name: string;
+        data_type: string;
+        udt_name: string;
+        ordinal_position: number;
+      }>(
+        `SELECT table_schema AS schema_name,
+                table_name,
+                column_name,
+                data_type,
+                udt_name,
+                ordinal_position
+         FROM information_schema.columns
+         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+           AND table_schema !~ '^pg_toast'
+         ORDER BY CASE WHEN table_schema = 'public' THEN 0 ELSE 1 END,
+                  table_schema,
+                  table_name,
+                  ordinal_position`
+      ),
+      pool.query<{
+        schema_name: string;
+        table_name: string;
+        column_name: string;
+      }>(
+        `SELECT n.nspname AS schema_name,
+                c.relname AS table_name,
+                a.attname AS column_name
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+         WHERE i.indisvalid
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND a.attnum > 0
+           AND NOT a.attisdropped`
+      ),
+    ]);
+
+    const indexedSet = new Set<string>();
+    for (const r of idxRes.rows) {
+      indexedSet.add(
+        `${r.schema_name}\0${r.table_name}\0${r.column_name.toLowerCase()}`
+      );
+    }
+
+    const tableMap = new Map<string, CatalogTable>();
+    for (const r of tableRes.rows) {
+      const displayName =
+        r.schema_name === "public"
+          ? r.table_name
+          : `${r.schema_name}.${r.table_name}`;
+      tableMap.set(`${r.schema_name}\0${r.table_name}`, {
+        name: displayName,
+        rawName: r.table_name,
+        schema: r.schema_name,
+        estimatedRows: Number(r.est_rows ?? 0),
+        columns: [],
+      });
+    }
+
+    for (const r of colRes.rows) {
+      const key = `${r.schema_name}\0${r.table_name}`;
+      const displayName =
+        r.schema_name === "public"
+          ? r.table_name
+          : `${r.schema_name}.${r.table_name}`;
+      let tbl = tableMap.get(key);
+      if (!tbl) {
+        tbl = {
+          name: displayName,
+          rawName: r.table_name,
+          schema: r.schema_name,
+          estimatedRows: 0,
+          columns: [],
+        };
+        tableMap.set(key, tbl);
+      }
+      const col: CatalogColumn = {
+        table: displayName,
+        rawTable: r.table_name,
+        schema: r.schema_name,
+        column: r.column_name,
+        dataType: r.data_type,
+        columnType: r.udt_name || r.data_type,
+        indexed: indexedSet.has(
+          `${r.schema_name}\0${r.table_name}\0${r.column_name.toLowerCase()}`
+        ),
+        ordinalPosition: Number(r.ordinal_position ?? 0),
+      };
+      tbl.columns.push(col);
+    }
+
+    const catalog: CatalogInfo = {
+      database: params.database,
+      loadedAt: Date.now(),
+      tables: [...tableMap.values()],
+    };
+    this.catalogs.set(params.id, catalog);
+    return catalog;
+  }
+
+  public async searchConnection(
+    params: DbConnectionParams,
+    query: DataSearchSourceQuery,
+    options: SearchEngineOptions,
+    emit: (events: SearchEvent[]) => void,
+    isCancelled: () => boolean
+  ): Promise<void> {
+    if (
+      query.mode === "pattern" &&
+      (query.scope === "values" || query.scope === "metadata")
+    ) {
+      return;
+    }
+
+    const uri = formatDripDbUri(params.dialect, params.id);
+    emit([
+      {
+        type: "begin",
+        path: uri,
+        format: "postgres",
+        displayName: params.name,
+        displayDetail: `${params.user}@${params.host}:${params.port}/${params.database}`,
+      },
+    ]);
+
+    let schemaMatches = 0;
+    let valueMatches = 0;
+    let rowsScanned = 0;
+    let columnsScanned = 0;
+
+    try {
+      if (isCancelled()) return;
+
+      if (query.mode === "pattern") {
+        const catalog = await this.loadCatalog(params);
+        if (isCancelled()) return;
+
+        const trimmedPattern = query.pattern.trim();
+        const browseAll =
+          query.scope === "schema" &&
+          (trimmedPattern === "" ||
+            (query.useRegex &&
+              (trimmedPattern === "." || trimmedPattern === ".*")));
+
+        const limit = browseAll
+          ? Math.max(query.maxMatchesPerSource, 1000)
+          : Math.max(query.maxMatchesPerSource, 1);
+
+        const batch: SearchEvent[] = [];
+        for (const table of catalog.tables) {
+          if (isCancelled() || schemaMatches >= limit) break;
+          const tableSpans = browseAll
+            ? []
+            : findUtf8Spans(
+                table.name,
+                query.pattern,
+                query.useRegex,
+                query.matchCase
+              );
+
+          for (const col of table.columns) {
+            if (isCancelled() || schemaMatches >= limit) break;
+            if (!columnAllowed(col.column, query.columns)) continue;
+            columnsScanned += 1;
+
+            if (browseAll) {
+              batch.push({
+                type: "match",
+                path: uri,
+                table: table.name,
+                kind: "schema",
+                column: col.column,
+                data_type: col.columnType || col.dataType,
+                spans: [],
+              });
+              schemaMatches += 1;
+              continue;
+            }
+
+            const colSpans = findUtf8Spans(
+              col.column,
+              query.pattern,
+              query.useRegex,
+              query.matchCase
+            );
+            if (colSpans.length > 0 || tableSpans.length > 0) {
+              batch.push({
+                type: "match",
+                path: uri,
+                table: table.name,
+                kind: "schema",
+                column: col.column,
+                data_type: col.columnType || col.dataType,
+                spans: colSpans,
+              });
+              schemaMatches += 1;
+            }
+          }
+        }
+        if (batch.length > 0 && !isCancelled()) {
+          emit(batch);
+        }
+      } else {
+        const colGlob = (query.whereColumn ?? "").trim();
+        const rawVal = query.whereValue ?? "";
+
+        if (isBroadWildcardGlob(colGlob)) {
+          emit([
+            {
+              type: "warning",
+              path: uri,
+              message:
+                "Broad wildcard column glob '*' is blocked on live PostgreSQL connections; enter a column name or prefix like CustomerId*.",
+            },
+          ]);
+        } else if (rawVal !== "") {
+          const catalog = await this.loadCatalog(params);
+          if (isCancelled()) return;
+
+          const colRegex = globToRegExp(colGlob, false);
+          interface CandidateTask {
+            table: CatalogTable;
+            col: CatalogColumn;
+            colKind: ColumnValueKind;
+            op: "=" | "LIKE";
+            param: string | number;
+          }
+
+          const tasks: CandidateTask[] = [];
+          const warnings: SearchEvent[] = [];
+
+          for (const table of catalog.tables) {
+            for (const col of table.columns) {
+              if (!colRegex.test(col.column)) continue;
+              if (!columnAllowed(col.column, query.columns)) continue;
+
+              const colKind = classifyPostgresType(col.dataType, col.columnType);
+              const pred = buildWherePredicate(rawVal, colKind);
+              if (pred.skip) continue;
+
+              if (options.indexedColumnsOnly && !col.indexed) {
+                warnings.push({
+                  type: "warning",
+                  path: uri,
+                  message: `Skipped unindexed column ${table.name}.${col.column} (indexedColumnsOnly is enabled).`,
+                });
+                continue;
+              }
+              if (
+                !col.indexed &&
+                options.maxUnindexedTableRows > 0 &&
+                table.estimatedRows > options.maxUnindexedTableRows
+              ) {
+                warnings.push({
+                  type: "warning",
+                  path: uri,
+                  message: `Skipped unindexed ${table.name}.${col.column} (~${table.estimatedRows} rows exceeds limit).`,
+                });
+                continue;
+              }
+
+              tasks.push({
+                table,
+                col,
+                colKind,
+                op: pred.op,
+                param: pred.param,
+              });
+            }
+          }
+
+          if (warnings.length > 0 && !isCancelled()) {
+            emit(warnings);
+          }
+
+          const pool = this.getPool(params);
+          const timeoutMs = Math.max(500, Math.floor(options.queryTimeoutMs));
+          const maxTotal = Math.max(1, query.maxMatchesPerSource);
+          const perTableLimit = Math.max(1, options.maxMatchesPerTable);
+
+          let taskIdx = 0;
+          const worker = async (): Promise<void> => {
+            while (taskIdx < tasks.length) {
+              if (isCancelled() || valueMatches >= maxTotal) return;
+              const task = tasks[taskIdx++];
+              columnsScanned += 1;
+
+              const remaining = maxTotal - valueMatches;
+              if (remaining <= 0) return;
+
+              const rowLimit = Math.min(perTableLimit, remaining);
+              const { sql, values } = buildPgWhereQuery(
+                task.table.schema ?? "public",
+                task.table.rawName ?? task.table.name,
+                task.col.column,
+                task.colKind,
+                task.op,
+                task.param,
+                query.matchCase,
+                rowLimit
+              );
+
+              const client = await pool.connect();
+              try {
+                await client.query("BEGIN TRANSACTION READ ONLY");
+                await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
+                const res = await client.query<{ __val: unknown }>(sql, values);
+                if (isCancelled()) return;
+
+                rowsScanned += res.rows.length;
+                const matchedEvents: SearchEvent[] = [];
+                let hitIdx = 0;
+
+                for (const row of res.rows) {
+                  if (matchedEvents.length >= rowLimit) break;
+                  if (valueMatches + matchedEvents.length >= maxTotal) break;
+
+                  const valStr = formatMatchValue(row.__val);
+                  matchedEvents.push({
+                    type: "match",
+                    path: uri,
+                    table: task.table.name,
+                    kind: "value",
+                    row: hitIdx++,
+                    column: task.col.column,
+                    value: valStr,
+                    spans: [{ start: 0, end: Buffer.byteLength(valStr, "utf8") }],
+                  });
+                }
+
+                if (matchedEvents.length > 0 && !isCancelled()) {
+                  valueMatches += matchedEvents.length;
+                  emit(matchedEvents);
+                }
+              } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (!isCancelled()) {
+                  emit([
+                    {
+                      type: "warning",
+                      path: uri,
+                      message: `${task.table.name}.${task.col.column}: ${msg}`,
+                    },
+                  ]);
+                }
+              } finally {
+                await client.query("ROLLBACK").catch(() => {});
+                client.release();
+              }
+            }
+          };
+
+          const workers = Array.from(
+            { length: Math.min(QUERY_CONCURRENCY, Math.max(1, tasks.length)) },
+            () => worker()
+          );
+          await Promise.all(workers);
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isCancelled()) {
+        emit([{ type: "warning", path: uri, message: msg }]);
+      }
+    } finally {
+      emit([
+        {
+          type: "end",
+          path: uri,
+          stats: {
+            schema_matches: schemaMatches,
+            value_matches: valueMatches,
+            rows_scanned: rowsScanned,
+            columns_scanned: columnsScanned,
+          },
+        },
+      ]);
+    }
+  }
+
+  public async getSchema(params: DbConnectionParams): Promise<RemoteSchemaInfo> {
+    const catalog = await this.loadCatalog(params);
+    return {
+      tables: catalog.tables.map((t) => ({
+        name: t.name,
+        rowCount: t.estimatedRows,
+        columns: t.columns.map((c) => ({
+          name: c.column,
+          type: c.columnType || c.dataType,
+        })),
+      })),
+    };
+  }
+
+  public async getTableData(
+    params: DbConnectionParams,
+    table: string,
+    page: number,
+    pageSize: number,
+    sortCol?: string,
+    sortDir?: "ASC" | "DESC",
+    timeoutMs = 5000,
+    where?: RemoteWhereFilter
+  ): Promise<RemoteQueryResult> {
+    const catalog = await this.loadCatalog(params);
+    const tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+
+    const qTable = quotePostgresTable(
+      tableInfo.schema ?? "public",
+      tableInfo.rawName ?? tableInfo.name
+    );
+
+    let whereClause = "";
+    let whereParam: unknown;
+    let hasWhere = false;
+    if (where) {
+      const colInfo =
+        tableInfo.columns.find((c) => c.column === where.column) ??
+        tableInfo.columns.find(
+          (c) => c.column.toLowerCase() === where.column.toLowerCase()
+        );
+      if (!colInfo) {
+        throw new Error(
+          `Unknown filter column '${where.column}' on table '${table}'.`
+        );
+      }
+      const colKind = classifyPostgresType(colInfo.dataType, colInfo.columnType);
+      const pred = buildWherePredicate(where.value, colKind);
+      if (pred.skip) {
+        return {
+          columns: tableInfo.columns.map((c) => ({
+            name: c.column,
+            type: c.columnType || c.dataType,
+          })),
+          rows: [],
+          totalRows: 0,
+          timeMs: 0,
+        };
+      }
+      const built = buildPgWhereClause(
+        colInfo.column,
+        colKind,
+        pred.op,
+        pred.param,
+        Boolean(where.matchCase)
+      );
+      whereClause = ` WHERE ${built.clause}`;
+      whereParam = built.value;
+      hasWhere = true;
+    }
+
+    let orderClause = "";
+    if (sortCol) {
+      const validCol = tableInfo.columns.find((c) => c.column === sortCol);
+      if (!validCol) {
+        throw new Error(`Unknown sort column '${sortCol}' on table '${table}'.`);
+      }
+      const dir = sortDir === "DESC" ? "DESC" : "ASC";
+      orderClause = ` ORDER BY ${quotePostgresIdent(validCol.column)} ${dir}`;
+    }
+
+    const safePage = Math.max(0, Math.floor(page));
+    const safeSize = Math.max(1, Math.min(1000, Math.floor(pageSize)));
+    const offset = safePage * safeSize;
+    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
+
+    const pool = this.getPool(params);
+    const client = await pool.connect();
+    const start = performance.now();
+
+    try {
+      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+
+      const dataSql = hasWhere
+        ? `SELECT * FROM ${qTable}${whereClause}${orderClause} LIMIT $2 OFFSET $3`
+        : `SELECT * FROM ${qTable}${orderClause} LIMIT $1 OFFSET $2`;
+      const dataValues = hasWhere
+        ? [whereParam, safeSize, offset]
+        : [safeSize, offset];
+
+      const res = await client.query<unknown[]>({
+        text: dataSql,
+        values: dataValues,
+        rowMode: "array",
+      });
+
+      let totalRows = hasWhere ? res.rows.length : tableInfo.estimatedRows;
+      try {
+        const cntRes = await client.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
+          hasWhere ? [whereParam] : []
+        );
+        totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
+      } catch {
+        // Keep fallback row count if COUNT(*) times out on large tables.
+      }
+
+      const timeMs = Math.round(performance.now() - start);
+      return {
+        columns: extractColumns(res.fields),
+        rows: res.rows.map((r) => r.map(sanitizeCellValue)),
+        totalRows,
+        timeMs,
+      };
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+
+  public async describeTable(
+    params: DbConnectionParams,
+    table: string,
+    timeoutMs = 5000
+  ): Promise<RemoteQueryResult> {
+    const catalog = await this.loadCatalog(params);
+    const tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+
+    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
+    const pool = this.getPool(params);
+    const client = await pool.connect();
+    const start = performance.now();
+
+    try {
+      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+
+      const res = await client.query<unknown[]>({
+        text: `SELECT column_name, data_type, is_nullable, column_default
+               FROM information_schema.columns
+               WHERE table_schema = $1 AND table_name = $2
+               ORDER BY ordinal_position`,
+        values: [
+          tableInfo.schema ?? "public",
+          tableInfo.rawName ?? tableInfo.name,
+        ],
+        rowMode: "array",
+      });
+      const timeMs = Math.round(performance.now() - start);
+      return {
+        columns: extractColumns(res.fields),
+        rows: res.rows.map((r) => r.map(sanitizeCellValue)),
+        totalRows: res.rows.length,
+        timeMs,
+      };
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+
+  public async runReadOnlyQuery(
+    params: DbConnectionParams,
+    sql: string,
+    timeoutMs = 5000
+  ): Promise<RemoteQueryResult> {
+    if (!isReadOnlySql(sql)) {
+      throw new Error(
+        "DripDB native fallback only permits read-only queries (SELECT, WITH, SHOW, EXPLAIN, VALUES)."
+      );
+    }
+
+    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
+    const pool = this.getPool(params);
+    const client = await pool.connect();
+    const start = performance.now();
+
+    try {
+      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+
+      const res = await client.query<unknown[]>({
+        text: sql,
+        rowMode: "array",
+      });
+      const timeMs = Math.round(performance.now() - start);
+      const sanitized = res.rows.map((r) =>
+        Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
+      );
+
+      return {
+        columns: extractColumns(res.fields),
+        rows: sanitized,
+        totalRows: sanitized.length,
+        timeMs,
+      };
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+}

@@ -2,12 +2,19 @@ import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
 import { ConnectionsTreeProvider, type DbTreeNode } from "./connectionsTree";
+import {
+  DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+  deliverCredentialsToRecipient,
+} from "./credentialHandoff";
 import { formatDripDbUri, parseDripDbUri } from "./glob";
 import { MysqlEngine, type SearchEngineOptions } from "./mysqlEngine";
+import { PostgresEngine } from "./postgresEngine";
 import type {
   ConnectionMetadata,
   DataSearchSourceConnection,
   DataSearchSourceQuery,
+  DbConnectionParams,
+  DbDialect,
   DripGrepDbApi,
   SearchEvent,
   SslMode,
@@ -23,13 +30,52 @@ function getEngineOptions(): SearchEngineOptions {
   };
 }
 
+function dialectLabel(dialect: DbDialect): string {
+  return dialect === "postgres" ? "PostgreSQL" : "MySQL";
+}
+
+function engineFor(
+  dialect: DbDialect,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): MysqlEngine | PostgresEngine {
+  return dialect === "postgres" ? postgresEngine : mysqlEngine;
+}
+
 async function promptAddConnection(
   store: ConnectionStore,
-  engine: MysqlEngine
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
 ): Promise<ConnectionMetadata | undefined> {
+  const dialectPick = await vscode.window.showQuickPick(
+    [
+      {
+        label: "MySQL",
+        description: "MySQL 8.x / MariaDB (port 3306)",
+        dialect: "mysql" as DbDialect,
+      },
+      {
+        label: "PostgreSQL",
+        description: "PostgreSQL 14+ (port 5432)",
+        dialect: "postgres" as DbDialect,
+      },
+    ],
+    {
+      title: "Add Database Connection (1/7): Engine",
+      placeHolder: "Select database type",
+      ignoreFocusOut: true,
+    }
+  );
+  if (!dialectPick) return undefined;
+
+  const dialect = dialectPick.dialect;
+  const label = dialectLabel(dialect);
+  const defaultPort = dialect === "postgres" ? "5432" : "3306";
+  const defaultUser = dialect === "postgres" ? "postgres" : "root";
+
   const host = await vscode.window.showInputBox({
-    title: "Add MySQL Connection (1/6): Host",
-    prompt: "MySQL server hostname or IP address",
+    title: `Add ${label} Connection (2/7): Host`,
+    prompt: `${label} server hostname or IP address`,
     value: "127.0.0.1",
     ignoreFocusOut: true,
     validateInput: (v) => (v.trim() ? undefined : "Host is required"),
@@ -37,9 +83,9 @@ async function promptAddConnection(
   if (host === undefined) return undefined;
 
   const portStr = await vscode.window.showInputBox({
-    title: "Add MySQL Connection (2/6): Port",
-    prompt: "MySQL port",
-    value: "3306",
+    title: `Add ${label} Connection (3/7): Port`,
+    prompt: `${label} port`,
+    value: defaultPort,
     ignoreFocusOut: true,
     validateInput: (v) => {
       const n = Number.parseInt(v.trim(), 10);
@@ -52,8 +98,8 @@ async function promptAddConnection(
   const port = Number.parseInt(portStr.trim(), 10);
 
   const database = await vscode.window.showInputBox({
-    title: "Add MySQL Connection (3/6): Database",
-    prompt: "Target schema / database name",
+    title: `Add ${label} Connection (4/7): Database`,
+    prompt: "Target database name",
     placeHolder: "e.g. chinook",
     ignoreFocusOut: true,
     validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
@@ -61,16 +107,16 @@ async function promptAddConnection(
   if (database === undefined) return undefined;
 
   const user = await vscode.window.showInputBox({
-    title: "Add MySQL Connection (4/6): Username",
-    prompt: "MySQL username",
-    value: "root",
+    title: `Add ${label} Connection (5/7): Username`,
+    prompt: `${label} username`,
+    value: defaultUser,
     ignoreFocusOut: true,
     validateInput: (v) => (v.trim() ? undefined : "Username is required"),
   });
   if (user === undefined) return undefined;
 
   const password = await vscode.window.showInputBox({
-    title: "Add MySQL Connection (5/6): Password",
+    title: `Add ${label} Connection (6/7): Password`,
     prompt: "Password (stored securely in VS Code SecretStorage)",
     password: true,
     ignoreFocusOut: true,
@@ -84,7 +130,7 @@ async function promptAddConnection(
       { label: "skip-verify", description: "Encrypt with TLS without CA check" },
     ],
     {
-      title: "Add MySQL Connection (6/6): TLS / SSL Mode",
+      title: `Add ${label} Connection (7/7): TLS / SSL Mode`,
       placeHolder: "Choose SSL mode",
       ignoreFocusOut: true,
     }
@@ -104,7 +150,7 @@ async function promptAddConnection(
   const meta: ConnectionMetadata = {
     id: crypto.randomUUID(),
     name: name.trim(),
-    dialect: "mysql",
+    dialect,
     host: host.trim(),
     port,
     database: database.trim(),
@@ -113,22 +159,24 @@ async function promptAddConnection(
     defaultEnabled: true,
   };
 
+  const params: DbConnectionParams = {
+    ...meta,
+    password,
+    readOnly: true,
+  };
+  const eng = engineFor(dialect, mysqlEngine, postgresEngine);
+
   try {
     const res = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: `Testing MySQL connection to ${meta.host}:${meta.port}/${meta.database}...`,
+        title: `Testing ${label} connection to ${meta.host}:${meta.port}/${meta.database}...`,
       },
-      () =>
-        engine.testConnection({
-          ...meta,
-          password,
-          readOnly: true,
-        })
+      () => eng.testConnection(params)
     );
     await store.save(meta, password);
     void vscode.window.showInformationMessage(
-      `Connected to ${meta.name} (MySQL ${res.version}, ${res.tableCount} tables).`
+      `Connected to ${meta.name} (${label} ${res.version}, ${res.tableCount} tables).`
     );
     return meta;
   } catch (err: unknown) {
@@ -170,8 +218,13 @@ async function openUriInDripView(
 
 export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const store = new ConnectionStore(context);
-  const engine = new MysqlEngine();
-  const treeProvider = new ConnectionsTreeProvider(store, engine);
+  const mysqlEngine = new MysqlEngine();
+  const postgresEngine = new PostgresEngine();
+  const treeProvider = new ConnectionsTreeProvider(
+    store,
+    mysqlEngine,
+    postgresEngine
+  );
 
   const treeView = vscode.window.createTreeView("dripgrepDb.connectionsView", {
     treeDataProvider: treeProvider,
@@ -180,7 +233,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
 
   const addCmd = vscode.commands.registerCommand(
     "dripgrepDb.addConnection",
-    () => promptAddConnection(store, engine)
+    () => promptAddConnection(store, mysqlEngine, postgresEngine)
   );
 
   const manageCmd = vscode.commands.registerCommand(
@@ -191,13 +244,13 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         vscode.QuickPickItem & { action: "add" | "conn"; conn?: ConnectionMetadata }
       > = [
         {
-          label: "$(add) Add MySQL Connection...",
-          description: "Configure a new read-only MySQL connection",
+          label: "$(add) Add Database Connection...",
+          description: "Configure a new read-only MySQL or PostgreSQL connection",
           action: "add",
         },
         ...conns.map((c) => ({
           label: `$(database) ${c.name}`,
-          description: `${c.user}@${c.host}:${c.port}/${c.database}`,
+          description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}`,
           action: "conn" as const,
           conn: c,
         })),
@@ -209,7 +262,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       });
       if (!picked) return;
       if (picked.action === "add") {
-        await promptAddConnection(store, engine);
+        await promptAddConnection(store, mysqlEngine, postgresEngine);
         return;
       }
       if (!picked.conn) return;
@@ -268,15 +321,15 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const testCmd = vscode.commands.registerCommand(
     "dripgrepDb.testConnection",
     async (node?: DbTreeNode) => {
-      const conn =
-        node && "conn" in node ? node.conn : undefined;
+      const conn = node && "conn" in node ? node.conn : undefined;
       if (!conn) return;
       const params = await store.getWithSecret(conn.id);
       if (!params) return;
+      const eng = engineFor(params.dialect, mysqlEngine, postgresEngine);
       try {
-        const res = await engine.testConnection(params);
+        const res = await eng.testConnection(params);
         void vscode.window.showInformationMessage(
-          `${conn.name}: OK (MySQL ${res.version}, ${res.tableCount} tables).`
+          `${conn.name}: OK (${dialectLabel(params.dialect)} ${res.version}, ${res.tableCount} tables).`
         );
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -289,10 +342,13 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.refreshSchema",
     async (node?: DbTreeNode) => {
       if (node && "conn" in node) {
-        engine.invalidateCatalog(node.conn.id);
+        engineFor(node.conn.dialect, mysqlEngine, postgresEngine).invalidateCatalog(
+          node.conn.id
+        );
         treeProvider.refresh(node.kind === "connection" ? node : undefined);
       } else {
-        engine.invalidateCatalog();
+        mysqlEngine.invalidateCatalog();
+        postgresEngine.invalidateCatalog();
         treeProvider.refresh();
       }
     }
@@ -309,7 +365,9 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         "Delete"
       );
       if (confirm !== "Delete") return;
-      await engine.closePool(conn.id);
+      await engineFor(conn.dialect, mysqlEngine, postgresEngine).closePool(
+        conn.id
+      );
       await store.delete(conn.id);
     }
   );
@@ -326,7 +384,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     deleteCmd,
     {
       dispose: () => {
-        void engine.disposeAll();
+        void mysqlEngine.disposeAll();
+        void postgresEngine.disposeAll();
       },
     }
   );
@@ -362,7 +421,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
           if (token.isCancellationRequested) return;
           const params = await store.getWithSecret(conn.id);
           if (!params || token.isCancellationRequested) return;
-          await engine.searchConnection(
+          const eng = engineFor(params.dialect, mysqlEngine, postgresEngine);
+          await eng.searchConnection(
             params,
             query,
             opts,
@@ -373,10 +433,25 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       );
     },
 
-    async getConnectionParams(uri: string) {
+    async deliverCredentials(
+      uri: string,
+      requestId: string,
+      recipientExtensionId = "dripgrep.dripview"
+    ): Promise<boolean> {
       const parsed = parseDripDbUri(uri);
-      if (!parsed) return null;
-      return store.getWithSecret(parsed.id);
+      if (!parsed) return false;
+      const trusted = vscode.workspace
+        .getConfiguration("dripgrepDb")
+        .get<string[]>("trustedCredentialExtensions", [
+          ...DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
+        ]);
+      return deliverCredentialsToRecipient({
+        requestId,
+        recipientId: recipientExtensionId,
+        trustedList: Array.isArray(trusted) ? trusted : [],
+        loadParams: () => store.getWithSecret(parsed.id),
+        extensions: vscode.extensions,
+      });
     },
 
     async getSchema(uri: string) {
@@ -384,24 +459,44 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
       const params = await store.getWithSecret(parsed.id);
       if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
-      return engine.getSchema(params);
+      return engineFor(params.dialect, mysqlEngine, postgresEngine).getSchema(
+        params
+      );
     },
 
-    async getTableData(uri, table, page, pageSize, sortCol, sortDir) {
+    async getTableData(uri, table, page, pageSize, sortCol, sortDir, where) {
       const parsed = parseDripDbUri(uri);
       if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
       const params = await store.getWithSecret(parsed.id);
       if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
       const opts = getEngineOptions();
-      return engine.getTableData(
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).getTableData(
         params,
         table,
         page,
         pageSize,
         sortCol,
         sortDir,
-        opts.queryTimeoutMs
+        opts.queryTimeoutMs,
+        where
       );
+    },
+
+    async describeTable(uri, table) {
+      const parsed = parseDripDbUri(uri);
+      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
+      const params = await store.getWithSecret(parsed.id);
+      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const opts = getEngineOptions();
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).describeTable(params, table, opts.queryTimeoutMs);
     },
 
     async runReadOnlyQuery(uri, sql) {
@@ -410,7 +505,11 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       const params = await store.getWithSecret(parsed.id);
       if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
       const opts = getEngineOptions();
-      return engine.runReadOnlyQuery(params, sql, opts.queryTimeoutMs);
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).runReadOnlyQuery(params, sql, opts.queryTimeoutMs);
     },
   };
 

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/jonasfoe/dripgrep-vscode-db/main/images/icon.png" alt="DripDB logo" width="80" />
+  <img src="images/icon.png" alt="DripDB logo" width="80" />
   <h1>DripDB — Database Connections for DripGrep &amp; DripView (<code>dripgrep.dripdb</code>)</h1>
   <p>
     Securely store MySQL and PostgreSQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.

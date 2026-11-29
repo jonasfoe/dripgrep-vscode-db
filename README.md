@@ -35,6 +35,20 @@
 
 </details>
 
+## Getting Started
+
+1. **Add a database connection** — Use any of these entry points (MySQL or PostgreSQL; passwords are stored in VS Code `SecretStorage`, never in settings):
+   - **Command Palette:** `Ctrl+Shift+P` / `Cmd+Shift+P` → **DripDB: Add Database Connection** (or **DripDB: Manage Connections**).
+   - **Explorer sidebar:** Open the **DripDB Connections** section and click **`+`**.
+   - **Inside DripGrep:** Open **`Formats ▾`** → **`+ Add`** under *Databases (MySQL / Postgres)*.
+   - **Inside DripView:** Run **DripView: Open Database** or click **`+`** in the Schema sidebar → **Add New Database Connection…**.
+2. **Search in DripGrep (`dripgrep.dripgrep`)** — Your saved connections automatically appear inside the **`Formats ▾`** popout alongside local file formats, with per-connection checkboxes:
+   - **`Text / Regex` mode:** Searches cached table & column schemas instantly (`All` or `Schema` scope); leave the box empty in `Schema` mode to browse all tables and columns.
+   - **`Col : Value` mode:** Press `Enter` to run read-only, parameterized row lookups across matching columns.
+3. **Browse & join in DripView (`dripgrep.dripview`)** — Open a connection directly or combine it with local files:
+   - Open straight into a viewer tab via **DripView: Open Database**, the **DripDB Connections** Explorer tree, or the **`↗`** button next to a connection/result in DripGrep.
+   - Or attach a saved connection into any open Parquet, CSV, DuckDB, or SQLite viewer tab via the Schema sidebar **`+`** button or **DripView: Attach Database** to `JOIN` live MySQL or PostgreSQL tables with local datasets in SQL.
+
 ## Features
 
 - **Single shared connection store** — Add and test MySQL and PostgreSQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.

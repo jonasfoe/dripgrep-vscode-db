@@ -499,6 +499,19 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       ).describeTable(params, table, opts.queryTimeoutMs);
     },
 
+    async countTableRows(uri, table) {
+      const parsed = parseDripDbUri(uri);
+      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
+      const params = await store.getWithSecret(parsed.id);
+      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const opts = getEngineOptions();
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).countTableRows(params, table, opts.queryTimeoutMs);
+    },
+
     async runReadOnlyQuery(uri, sql) {
       const parsed = parseDripDbUri(uri);
       if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);

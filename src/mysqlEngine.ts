@@ -27,6 +27,7 @@ import type {
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const QUERY_CONCURRENCY = 3;
+const EXACT_COUNT_MAX_ESTIMATE = 50_000;
 
 export interface SearchEngineOptions {
   queryTimeoutMs: number;
@@ -804,7 +805,8 @@ export class MysqlEngine {
     return {
       tables: catalog.tables.map((t) => ({
         name: t.name,
-        rowCount: t.estimatedRows,
+        rowCount: t.exactRowCount ?? t.estimatedRows,
+        rowCountEstimated: t.exactRowCount === undefined,
         columns: t.columns.map((c) => ({
           name: c.column,
           type: c.columnType || c.dataType,
@@ -856,6 +858,8 @@ export class MysqlEngine {
           })),
           rows: [],
           totalRows: 0,
+          totalRowsEstimated: false,
+          hasMore: false,
           timeMs: 0,
         };
       }
@@ -886,24 +890,49 @@ export class MysqlEngine {
 
     const [rows, fields] = await pool.query<mysql.RowDataPacket[]>({
       sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ * FROM ${qTable}${whereClause}${orderClause} LIMIT ? OFFSET ?`,
-      values: [...whereValues, safeSize, offset],
+      values: [...whereValues, safeSize + 1, offset],
       rowsAsArray: true,
       timeout: timeoutMs + 1000,
     });
 
     const rawArrayRows = rows as unknown as unknown[][];
+    const hasMore = rawArrayRows.length > safeSize;
+    const slicedRawRows = hasMore
+      ? rawArrayRows.slice(0, safeSize)
+      : rawArrayRows;
     const filteredRawRows =
       caseSensitiveStringColIdx >= 0 && where
-        ? rawArrayRows.filter((r) =>
+        ? slicedRawRows.filter((r) =>
             matchesWhereCaseSensitive(
               formatMatchValue(r[caseSensitiveStringColIdx]),
               where.value
             )
           )
-        : rawArrayRows;
+        : slicedRawRows;
 
-    let totalRows = where ? filteredRawRows.length : tableInfo.estimatedRows;
-    if (caseSensitiveStringColIdx < 0) {
+    let totalRows: number;
+    let totalRowsEstimated: boolean;
+
+    if (!hasMore && caseSensitiveStringColIdx < 0) {
+      totalRows = offset + filteredRawRows.length;
+      totalRowsEstimated = false;
+      if (!where) {
+        tableInfo.exactRowCount = totalRows;
+      }
+    } else if (!where && tableInfo.exactRowCount !== undefined) {
+      totalRows = tableInfo.exactRowCount;
+      totalRowsEstimated = false;
+    } else if (
+      tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE ||
+      caseSensitiveStringColIdx >= 0
+    ) {
+      totalRows = !where
+        ? Math.max(tableInfo.estimatedRows, offset + filteredRawRows.length + (hasMore ? 1 : 0))
+        : offset + filteredRawRows.length;
+      totalRowsEstimated = hasMore || caseSensitiveStringColIdx >= 0;
+    } else {
+      totalRows = where ? offset + filteredRawRows.length : tableInfo.estimatedRows;
+      totalRowsEstimated = true;
       try {
         const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
           sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}${whereClause}`,
@@ -911,8 +940,12 @@ export class MysqlEngine {
           timeout: timeoutMs + 1000,
         });
         totalRows = Number(cntRows[0]?.cnt ?? totalRows);
+        totalRowsEstimated = false;
+        if (!where) {
+          tableInfo.exactRowCount = totalRows;
+        }
       } catch {
-        // Keep fallback row count if COUNT(*) times out on large tables.
+        // Keep estimated row count if COUNT(*) times out on large tables.
       }
     }
 
@@ -923,8 +956,32 @@ export class MysqlEngine {
       columns: extractColumns(fields),
       rows: arrayRows,
       totalRows,
+      totalRowsEstimated,
+      hasMore,
       timeMs,
     };
+  }
+
+  public async countTableRows(
+    params: MysqlConnectionParams,
+    table: string,
+    timeoutMs = 5000
+  ): Promise<number> {
+    const catalog = await this.loadCatalog(params);
+    const tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+
+    const pool = this.getPool(params);
+    const qTable = quoteMysqlIdent(tableInfo.name);
+    const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
+      sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}`,
+      timeout: timeoutMs + 1000,
+    });
+    const count = Number(cntRows[0]?.cnt ?? 0);
+    tableInfo.exactRowCount = count;
+    return count;
   }
 
   public async describeTable(

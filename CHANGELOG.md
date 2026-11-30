@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **PostgreSQL support:** Add, test, browse, and search PostgreSQL 14+ connections (`dripdb://postgres/<id>`) alongside MySQL, with `INFORMATION_SCHEMA` / `pg_class` / `pg_index` catalog caching, `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` enforcement, UUID/boolean/numeric type filtering, and `postgres-integration` CI coverage.
 - **Push-only trusted-recipient credential handoff (`deliverCredentials`):** Replaced public `getConnectionParams` credential pull with `deliverCredentials(uri, requestId, recipientExtensionId?)` pushing directly to trusted extensions (`dripgrepDb.trustedCredentialExtensions`, default `["dripgrep.dripview"]`).
-- **Parameterized native `where` & `describeTable`:** Added optional parameterized `where` filtering to `getTableData` and `describeTable(uri, table)` on `dataConnectionProvider` v1 so DripView needs no native MySQL/Postgres SQL builders.
+- **Parameterized native `where`, `describeTable`, and `countTableRows`:** Added optional parameterized `where` filtering to `getTableData`, `describeTable(uri, table)`, and on-demand `countTableRows(uri, table)` on `dataConnectionProvider` v1 so DripView needs no native MySQL/Postgres SQL builders.
+- **Large-table-safe `getTableData` (`LIMIT + 1` & estimated counts):** Probed one extra row (`hasMore`) instead of running automatic `SELECT COUNT(*)` on tables estimated over `50,000` rows, returning `totalRowsEstimated` / `rowCountEstimated` flags and caching exact counts per session once known.
 
 ### Fixed
 - **Hardened `isReadOnlySql()`:** Reject `;`-separated multi-statement queries, unclosed literals/comments, `SELECT ... INTO`, and transaction-escape/mutating keywords (`COMMIT`, `ROLLBACK`, `SET`, `CALL`, etc.) in native read-only SQL execution.

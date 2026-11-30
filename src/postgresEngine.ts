@@ -28,6 +28,7 @@ import type {
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const QUERY_CONCURRENCY = 3;
+const EXACT_COUNT_MAX_ESTIMATE = 50_000;
 
 const PRESERVE_TEXT_OIDS = new Set([
   1082, // date
@@ -723,7 +724,8 @@ export class PostgresEngine {
     return {
       tables: catalog.tables.map((t) => ({
         name: t.name,
-        rowCount: t.estimatedRows,
+        rowCount: t.exactRowCount ?? t.estimatedRows,
+        rowCountEstimated: t.exactRowCount === undefined,
         columns: t.columns.map((c) => ({
           name: c.column,
           type: c.columnType || c.dataType,
@@ -777,6 +779,8 @@ export class PostgresEngine {
           })),
           rows: [],
           totalRows: 0,
+          totalRowsEstimated: false,
+          hasMore: false,
           timeMs: 0,
         };
       }
@@ -819,8 +823,8 @@ export class PostgresEngine {
         ? `SELECT * FROM ${qTable}${whereClause}${orderClause} LIMIT $2 OFFSET $3`
         : `SELECT * FROM ${qTable}${orderClause} LIMIT $1 OFFSET $2`;
       const dataValues = hasWhere
-        ? [whereParam, safeSize, offset]
-        : [safeSize, offset];
+        ? [whereParam, safeSize + 1, offset]
+        : [safeSize + 1, offset];
 
       const res = await client.query<unknown[]>({
         text: dataSql,
@@ -828,24 +832,88 @@ export class PostgresEngine {
         rowMode: "array",
       });
 
-      let totalRows = hasWhere ? res.rows.length : tableInfo.estimatedRows;
-      try {
-        const cntRes = await client.query<{ cnt: string }>(
-          `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
-          hasWhere ? [whereParam] : []
-        );
-        totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
-      } catch {
-        // Keep fallback row count if COUNT(*) times out on large tables.
+      const hasMore = res.rows.length > safeSize;
+      const pageRawRows = hasMore ? res.rows.slice(0, safeSize) : res.rows;
+
+      let totalRows: number;
+      let totalRowsEstimated: boolean;
+
+      if (!hasMore) {
+        totalRows = offset + pageRawRows.length;
+        totalRowsEstimated = false;
+        if (!hasWhere) {
+          tableInfo.exactRowCount = totalRows;
+        }
+      } else if (!hasWhere && tableInfo.exactRowCount !== undefined) {
+        totalRows = tableInfo.exactRowCount;
+        totalRowsEstimated = false;
+      } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
+        totalRows = !hasWhere
+          ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
+          : offset + pageRawRows.length;
+        totalRowsEstimated = true;
+      } else {
+        totalRows = hasWhere
+          ? offset + pageRawRows.length
+          : tableInfo.estimatedRows;
+        totalRowsEstimated = true;
+        try {
+          const cntRes = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
+            hasWhere ? [whereParam] : []
+          );
+          totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
+          totalRowsEstimated = false;
+          if (!hasWhere) {
+            tableInfo.exactRowCount = totalRows;
+          }
+        } catch {
+          // Keep fallback row count if COUNT(*) times out on large tables.
+        }
       }
 
       const timeMs = Math.round(performance.now() - start);
       return {
         columns: extractColumns(res.fields),
-        rows: res.rows.map((r) => r.map(sanitizeCellValue)),
+        rows: pageRawRows.map((r) => r.map(sanitizeCellValue)),
         totalRows,
+        totalRowsEstimated,
+        hasMore,
         timeMs,
       };
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+
+  public async countTableRows(
+    params: DbConnectionParams,
+    table: string,
+    timeoutMs = 5000
+  ): Promise<number> {
+    const catalog = await this.loadCatalog(params);
+    const tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+
+    const qTable = quotePostgresTable(
+      tableInfo.schema ?? "public",
+      tableInfo.rawName ?? tableInfo.name
+    );
+    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
+    const pool = this.getPool(params);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+      const cntRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM ${qTable}`
+      );
+      const count = Number(cntRes.rows[0]?.cnt ?? 0);
+      tableInfo.exactRowCount = count;
+      return count;
     } finally {
       await client.query("ROLLBACK").catch(() => {});
       client.release();

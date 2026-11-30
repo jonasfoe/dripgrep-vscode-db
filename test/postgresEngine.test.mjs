@@ -63,6 +63,119 @@ test("PostgreSQL DripDB URI, identifiers, and type classification", () => {
   assert.deepEqual(buildWherePredicate("alice", "int"), { skip: true });
 });
 
+test("PostgresEngine skips automatic COUNT(*) on large tables, probes hasMore via LIMIT+1, and caches countTableRows", async () => {
+  const engine = new PostgresEngine();
+  const params = {
+    id: "big-pg",
+    name: "Big Work PG",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  engine.catalogs.set(params.id, {
+    database: "prod",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "huge_logs",
+        rawName: "huge_logs",
+        schema: "public",
+        estimatedRows: 3_000_000,
+        columns: [
+          { table: "huge_logs", rawTable: "huge_logs", schema: "public", column: "id", dataType: "bigint", columnType: "int8", indexed: true, ordinalPosition: 1 },
+        ],
+      },
+      {
+        name: "small_flags",
+        rawName: "small_flags",
+        schema: "public",
+        estimatedRows: 20,
+        columns: [
+          { table: "small_flags", rawTable: "small_flags", schema: "public", column: "k", dataType: "text", columnType: "text", indexed: true, ordinalPosition: 1 },
+        ],
+      },
+    ],
+  });
+
+  const executedSql = [];
+  let mode = "huge";
+  const fakeClient = {
+    async query(arg) {
+      const sql = typeof arg === "string" ? arg : arg.text;
+      executedSql.push(sql);
+      if (sql.startsWith("BEGIN") || sql.startsWith("SET LOCAL") || sql === "ROLLBACK") {
+        return { rows: [], fields: [] };
+      }
+      if (sql.includes("COUNT(*)")) {
+        return { rows: [{ cnt: "2999123" }], fields: [] };
+      }
+      if (mode === "huge") {
+        return {
+          rows: Array.from({ length: 11 }, (_, i) => [i + 1]),
+          fields: [{ name: "id", dataTypeID: 20 }],
+        };
+      }
+      return {
+        rows: [["x"], ["y"]],
+        fields: [{ name: "k", dataTypeID: 25 }],
+      };
+    },
+    release() {},
+  };
+  engine.getPool = () => ({ async connect() { return fakeClient; } });
+
+  const initialSchema = await engine.getSchema(params);
+  assert.equal(initialSchema.tables[0].rowCount, 3_000_000);
+  assert.equal(initialSchema.tables[0].rowCountEstimated, true);
+
+  mode = "huge";
+  const page0 = await engine.getTableData(params, "huge_logs", 0, 10);
+  assert.equal(page0.rows.length, 10);
+  assert.equal(page0.hasMore, true);
+  assert.equal(page0.totalRows, 3_000_000);
+  assert.equal(page0.totalRowsEstimated, true);
+  assert.equal(
+    executedSql.some((s) => s.includes("COUNT(*)")),
+    false,
+    "getTableData must not run COUNT(*) when estimatedRows > 50,000"
+  );
+
+  executedSql.length = 0;
+  mode = "small";
+  const smallPage = await engine.getTableData(params, "small_flags", 0, 10);
+  assert.equal(smallPage.rows.length, 2);
+  assert.equal(smallPage.hasMore, false);
+  assert.equal(smallPage.totalRows, 2);
+  assert.equal(smallPage.totalRowsEstimated, false);
+  assert.equal(
+    executedSql.some((s) => s.includes("COUNT(*)")),
+    false
+  );
+
+  executedSql.length = 0;
+  const exact = await engine.countTableRows(params, "huge_logs");
+  assert.equal(exact, 2_999_123);
+  assert.equal(executedSql.filter((s) => s.includes("COUNT(*)")).length, 1);
+
+  const cachedSchema = await engine.getSchema(params);
+  assert.equal(cachedSchema.tables[0].rowCount, 2_999_123);
+  assert.equal(cachedSchema.tables[0].rowCountEstimated, false);
+
+  executedSql.length = 0;
+  mode = "huge";
+  const page1 = await engine.getTableData(params, "huge_logs", 1, 10);
+  assert.equal(page1.totalRows, 2_999_123);
+  assert.equal(page1.totalRowsEstimated, false);
+  assert.equal(executedSql.some((s) => s.includes("COUNT(*)")), false);
+});
+
 const liveHost = process.env.DRIPGREP_TEST_PG_HOST;
 test(
   "Live Chinook PostgreSQL search, schema browse, and read-only viewer queries",

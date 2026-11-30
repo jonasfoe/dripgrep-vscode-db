@@ -198,6 +198,125 @@ test("deliverCredentialsToRecipient restricts push handoff to trusted extensions
   assert.deepEqual(received, { reqId: "req-3", params: sampleParams });
 });
 
+test("MysqlEngine skips automatic COUNT(*) on large tables, probes hasMore via LIMIT+1, and caches countTableRows", async () => {
+  const engine = new MysqlEngine();
+  const params = {
+    id: "big-mysql",
+    name: "Big Work MySQL",
+    dialect: "mysql",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  engine.catalogs.set(params.id, {
+    database: "prod",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "huge_events",
+        estimatedRows: 5_000_000,
+        columns: [
+          { table: "huge_events", column: "id", dataType: "bigint", columnType: "bigint", indexed: true, ordinalPosition: 1 },
+          { table: "huge_events", column: "payload", dataType: "varchar", columnType: "varchar(255)", indexed: false, ordinalPosition: 2 },
+        ],
+      },
+      {
+        name: "tiny_cfg",
+        estimatedRows: 100,
+        columns: [
+          { table: "tiny_cfg", column: "k", dataType: "varchar", columnType: "varchar(64)", indexed: true, ordinalPosition: 1 },
+        ],
+      },
+    ],
+  });
+
+  const executedSql = [];
+  let mode = "huge";
+  const fakePool = {
+    async query(opts) {
+      const sql = typeof opts === "string" ? opts : opts.sql;
+      executedSql.push(sql);
+      if (sql.includes("COUNT(*)")) {
+        return [[{ cnt: 4_987_654 }], []];
+      }
+      if (mode === "huge") {
+        // Return pageSize + 1 rows (11) to indicate hasMore = true
+        const rows = Array.from({ length: 11 }, (_, i) => [i + 1, `ev_${i + 1}`]);
+        return [
+          rows,
+          [
+            { name: "id", type: 8 },
+            { name: "payload", type: 253 },
+          ],
+        ];
+      }
+      // tiny table with 3 rows (< pageSize)
+      return [
+        [["a"], ["b"], ["c"]],
+        [{ name: "k", type: 253 }],
+      ];
+    },
+  };
+  engine.getPool = () => fakePool;
+
+  const initialSchema = await engine.getSchema(params);
+  assert.equal(initialSchema.tables[0].rowCount, 5_000_000);
+  assert.equal(initialSchema.tables[0].rowCountEstimated, true);
+
+  mode = "huge";
+  const page0 = await engine.getTableData(params, "huge_events", 0, 10);
+  assert.equal(page0.rows.length, 10);
+  assert.equal(page0.hasMore, true);
+  assert.equal(page0.totalRows, 5_000_000);
+  assert.equal(page0.totalRowsEstimated, true);
+  assert.equal(
+    executedSql.some((s) => s.includes("COUNT(*)")),
+    false,
+    "getTableData must not run COUNT(*) when estimatedRows > 50,000"
+  );
+
+  // Small table fitting on first page computes exact count from !hasMore without COUNT(*)
+  executedSql.length = 0;
+  mode = "tiny";
+  const tinyPage = await engine.getTableData(params, "tiny_cfg", 0, 10);
+  assert.equal(tinyPage.rows.length, 3);
+  assert.equal(tinyPage.hasMore, false);
+  assert.equal(tinyPage.totalRows, 3);
+  assert.equal(tinyPage.totalRowsEstimated, false);
+  assert.equal(
+    executedSql.some((s) => s.includes("COUNT(*)")),
+    false,
+    "getTableData must not run COUNT(*) when !hasMore"
+  );
+
+  // Explicit countTableRows runs COUNT(*), caches exactRowCount, and avoids future COUNT(*)
+  executedSql.length = 0;
+  const exact = await engine.countTableRows(params, "huge_events");
+  assert.equal(exact, 4_987_654);
+  assert.equal(executedSql.filter((s) => s.includes("COUNT(*)")).length, 1);
+
+  const cachedSchema = await engine.getSchema(params);
+  assert.equal(cachedSchema.tables[0].rowCount, 4_987_654);
+  assert.equal(cachedSchema.tables[0].rowCountEstimated, false);
+
+  executedSql.length = 0;
+  mode = "huge";
+  const page1 = await engine.getTableData(params, "huge_events", 1, 10);
+  assert.equal(page1.totalRows, 4_987_654);
+  assert.equal(page1.totalRowsEstimated, false);
+  assert.equal(
+    executedSql.some((s) => s.includes("COUNT(*)")),
+    false,
+    "cached exactRowCount should prevent re-running COUNT(*) on page flips"
+  );
+});
+
 const liveHost = process.env.DRIPGREP_TEST_MYSQL_HOST;
 test(
   "Live Chinook MySQL search, schema browse, and read-only viewer queries",

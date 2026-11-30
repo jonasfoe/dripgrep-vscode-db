@@ -37,6 +37,7 @@ export interface CatalogTable {
   rawName?: string;
   schema?: string;
   estimatedRows: number;
+  exactRowCount?: number;
   columns: CatalogColumn[];
 }
 
@@ -150,6 +151,7 @@ export interface RemoteSchemaColumn {
 export interface RemoteSchemaTable {
   name: string;
   rowCount: number;
+  rowCountEstimated?: boolean;
   columns: RemoteSchemaColumn[];
 }
 
@@ -166,6 +168,8 @@ export interface RemoteQueryResult {
   columns: RemoteColumnInfo[];
   rows: unknown[][];
   totalRows: number;
+  totalRowsEstimated?: boolean;
+  hasMore?: boolean;
   timeMs: number;
 }
 
@@ -194,6 +198,7 @@ export interface DataConnectionProviderApiV1 {
     where?: RemoteWhereFilter
   ): Promise<RemoteQueryResult>;
   describeTable(uri: string, table: string): Promise<RemoteQueryResult>;
+  countTableRows(uri: string, table: string): Promise<number>;
   runReadOnlyQuery(uri: string, sql: string): Promise<RemoteQueryResult>;
 }
 

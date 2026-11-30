@@ -5,23 +5,19 @@
     Securely store MySQL and PostgreSQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.
   </p>
   <p>
-    <img src="https://img.shields.io/badge/MySQL-4479A1?style=flat-square" alt="MySQL" />
-    <img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" />
-    <img src="https://img.shields.io/badge/DripGrep_Search-06B6D4?style=flat-square" alt="DripGrep Integration" />
-    <img src="https://img.shields.io/badge/DripView_Viewer-8B5CF6?style=flat-square" alt="DripView Integration" />
-    <a href="#ai-native-development">
-      <img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" />
-    </a>
-    <a href="LICENSE">
-      <img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" />
-    </a>
+    <a href="#features"><img src="https://img.shields.io/badge/MySQL-4479A1?style=flat-square" alt="MySQL" /></a>
+    <a href="#features"><img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" /></a>
+    <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep"><img src="https://img.shields.io/badge/DripGrep_Search-06B6D4?style=flat-square" alt="DripGrep Integration" /></a>
+    <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview"><img src="https://img.shields.io/badge/DripView_Viewer-8B5CF6?style=flat-square" alt="DripView Integration" /></a>
+    <a href="#ai-native-development"><img src="https://img.shields.io/badge/development-AI--native-06B6D4?style=flat-square" alt="AI-Native Development" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square" alt="MIT License" /></a>
   </p>
 </div>
 
 <p align="center">
-  <img src="images/screenshot-dripdb.png" alt="DripDB Connections in VSCodium (placeholder 1280x720)" width="860" />
+  <img src="images/screenshot-dripdb.png" alt="DripDB live database integration in VS Code" width="860" />
   <br />
-  <sub><em>Placeholder (1280×720, 16:9) — Full VSCodium window with DripDB Connections &amp; Formats ▾ MySQL toggle highlighted and companion panes dimmed.</em></sub>
+  <sub><em>DripDB (amber) powering live MySQL &amp; PostgreSQL search in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep">DripGrep</a> (<code>Formats + 2 DB</code>) and live database tabs in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview">DripView</a> (<code>chinook MySQL</code>).</em></sub>
 </p>
 
 <details>
@@ -56,6 +52,17 @@
   - **`Text / Regex` mode:** Searches cached `INFORMATION_SCHEMA` metadata (`Schema` / `All` scopes) with zero table scans; supports empty / `.` schema browsing across all tables and columns.
   - **`Col : Value` mode:** Executes read-only, parameterized `WHERE col = ?` / `$1` (or `LIKE`/`ILIKE`) queries on Enter with `MAX_EXECUTION_TIME` / `statement_timeout` timeouts, automatic type filtering (skipping incompatible/binary columns), bare-`*` wildcard protection, and optional `dripgrepDb.indexedColumnsOnly` / `dripgrepDb.maxUnindexedTableRows` guardrails.
 - **`dataConnectionProvider` v1 (`dripgrep.dripview`)** — Resolves `dripdb://mysql/<id>` and `dripdb://postgres/<id>` URIs in-process for DripView via a push-only trusted-recipient credential handoff (`deliverCredentials` → `dripgrep.dripview`, configurable via `dripgrepDb.trustedCredentialExtensions`; passwords are never exposed on a public pull API), plus parameterized native `mysql2` and `pg` read-only fallbacks (`getTableData(..., where)` with `LIMIT + 1` large-table-safe estimated counts, `describeTable`, and on-demand `countTableRows`).
+
+## Drip Ecosystem
+
+Each tool works standalone and integrates seamlessly when installed together (`code --install-extension dripgrep.<id>`):
+
+| Project | Role | Links |
+| --- | --- | --- |
+| **DripDB** *(this extension)* | Secure MySQL & PostgreSQL connection provider (`dripgrep.dripdb`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode-db) |
+| **DripGrep** | `Ctrl+Shift+F`-style Data Search sidebar (`dripgrep.dripgrep`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripgrep) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode) |
+| **DripView** | DuckDB, Parquet, Arrow, SQLite, Excel & CSV/TSV viewer + `@dripview` AI (`dripgrep.dripview`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripview) · [GitHub](https://github.com/jonasfoe/dripview) |
+| **`dripgrep` CLI** | Standalone Rust CLI & Python (`uvx dripgrep`) search engine | [GitHub](https://github.com/jonasfoe/dripgrep) |
 
 ## Settings
 

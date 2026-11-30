@@ -6,6 +6,10 @@
   "publisher": "dripgrep",
   "license": "MIT",
   "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#0F172A",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/jonasfoe/dripgrep-vscode-db"
@@ -28,6 +32,7 @@
     "database",
     "dripgrep",
     "dripview",
+    "dripdb",
     "data search",
     "sql",
     "explorer"

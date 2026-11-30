@@ -24,7 +24,7 @@
 <summary><strong>▶ Watch the 2-minute ecosystem walkthrough (DripGrep + DripView + DripDB)</strong></summary>
 
 <p align="center">
-  <a href="https://github.com/jonasfoe/dripgrep-vscode-db/raw/main/media/walkthrough.mp4">
+  <a href="https://github.com/user-attachments/assets/18856807-bc88-4644-b72c-54ca81bec99d">
     <img src="images/walkthrough-poster.png" alt="2-minute ecosystem walkthrough video (DripGrep + DripView + DripDB)" width="780" />
   </a>
   <br />

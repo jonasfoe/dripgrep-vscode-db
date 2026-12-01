@@ -5,6 +5,9 @@
     Securely store MySQL and PostgreSQL connections once and search or browse live databases from <a href="https://github.com/jonasfoe/dripgrep-vscode">DripGrep</a> and <a href="https://github.com/jonasfoe/dripview">DripView</a>.
   </p>
   <p>
+    <strong>Lightweight by design:</strong> lazy-activated, pure JS with no Python or external DB drivers, no telemetry, and credentials stay in VS Code <code>SecretStorage</code>.
+  </p>
+  <p>
     <a href="#features"><img src="https://img.shields.io/badge/MySQL-4479A1?style=flat-square" alt="MySQL" /></a>
     <a href="#features"><img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square" alt="PostgreSQL" /></a>
     <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep"><img src="https://img.shields.io/badge/DripGrep_Search-06B6D4?style=flat-square" alt="DripGrep Integration" /></a>
@@ -17,7 +20,7 @@
 <p align="center">
   <img src="images/screenshot-dripdb.png" alt="DripDB live database integration in VS Code" width="860" />
   <br />
-  <sub><em>DripDB (amber) powering live MySQL &amp; PostgreSQL search in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep">DripGrep</a> (<code>Formats + 2 DB</code>) and live database tabs in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview">DripView</a> (<code>chinook MySQL</code>).</em></sub>
+  <sub><em>DripDB powering live MySQL &amp; PostgreSQL search in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep">DripGrep</a> (<code>Formats + 2 DB</code>) and live database tabs in <a href="https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview">DripView</a> (<code>chinook MySQL</code>).</em></sub>
 </p>
 
 <details>

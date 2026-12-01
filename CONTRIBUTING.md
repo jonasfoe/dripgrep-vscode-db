@@ -30,3 +30,4 @@ npm test
 1. Ensure `npm run typecheck`, `npm run build`, and `npm test` all pass.
 2. Never persist database passwords in settings, URIs, logs, or CLI arguments — keep all secrets in VS Code `SecretStorage`.
 3. Preserve read-only transaction and timeout guardrails on live database queries.
+4. Add a brief user-facing bullet under `## [Unreleased]` in `CHANGELOG.md` for features or bug fixes (skip for CI/docs/test-only changes); PRs are typically squash-merged.

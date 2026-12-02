@@ -180,7 +180,7 @@
     "watch": "node esbuild.config.js --watch",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
-    "package": "npm run build && vsce package",
+    "package": "npm run build && npx --yes @vscode/vsce package",
     "vscode:prepublish": "node esbuild.config.js --production"
   },
   "dependencies": {
@@ -191,7 +191,6 @@
     "@types/node": "^22.0.0",
     "@types/pg": "^8.11.10",
     "@types/vscode": "^1.100.0",
-    "@vscode/vsce": "^3.3.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
   }

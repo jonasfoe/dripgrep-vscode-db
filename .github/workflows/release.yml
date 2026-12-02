@@ -65,6 +65,30 @@ jobs:
       - run: npm test
       - run: npx --yes @vscode/vsce package
 
+      - name: Verify required runtime assets in VSIX
+        shell: bash
+        run: |
+          vsix=$(ls -1 *.vsix | head -n 1)
+          echo "Checking $vsix for required runtime assets"
+          python3 -c '
+          import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          names = set(z.namelist())
+          required = [
+              "extension/dist/extension.js",
+              "extension/images/icon.png",
+          ]
+          missing = [r for r in required if r not in names]
+          forbidden = [n for n in names if n.lower().endswith(".mp4") or n.startswith("extension/assets/")]
+          if missing:
+              print("Missing required assets:", missing)
+              sys.exit(1)
+          if forbidden:
+              print("Unexpected repo-only assets in VSIX:", forbidden)
+              sys.exit(1)
+          print("Verified required runtime assets in", sys.argv[1])
+          ' "$vsix"
+
       - uses: actions/upload-artifact@v7
         with:
           name: dripdb-universal

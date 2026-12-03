@@ -9,6 +9,7 @@ const rootDir = path.resolve(__dirname, "..");
 
 const require = createRequire(import.meta.url);
 const {
+  buildTimedSelectSql,
   buildWherePredicate,
   classifyMysqlType,
   DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
@@ -17,6 +18,7 @@ const {
   formatDripDbUri,
   globToRegExp,
   isBroadWildcardGlob,
+  isMariaDbVersion,
   isReadOnlySql,
   isTrustedCredentialRecipient,
   matchesWhereCaseSensitive,
@@ -318,6 +320,80 @@ test("MysqlEngine skips automatic COUNT(*) on large tables, probes hasMore via L
     executedSql.some((s) => s.includes("COUNT(*)")),
     false,
     "cached exactRowCount should prevent re-running COUNT(*) on page flips"
+  );
+});
+
+test("MariaDB version sniffing and SET STATEMENT max_statement_time timeout parity", async () => {
+  assert.equal(isMariaDbVersion("11.4.2-MariaDB-ubu2404"), true);
+  assert.equal(isMariaDbVersion("8.4.3"), false);
+
+  assert.equal(
+    buildTimedSelectSql("* FROM `Customer` LIMIT 10", 5000, false),
+    "SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM `Customer` LIMIT 10"
+  );
+  assert.equal(
+    buildTimedSelectSql("* FROM `Customer` LIMIT 10", 2500, true),
+    "SET STATEMENT max_statement_time=2.5 FOR SELECT * FROM `Customer` LIMIT 10"
+  );
+
+  const engine = new MysqlEngine();
+  const params = {
+    id: "maria-1",
+    name: "Local MariaDB",
+    dialect: "mysql",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "chinook",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+  engine.serverFlavors.set(params.id, true);
+  engine.catalogs.set(params.id, {
+    database: "chinook",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "Customer",
+        estimatedRows: 59,
+        columns: [
+          {
+            table: "Customer",
+            column: "CustomerId",
+            dataType: "int",
+            columnType: "int",
+            indexed: true,
+            ordinalPosition: 1,
+          },
+        ],
+      },
+    ],
+  });
+
+  const executedSql = [];
+  engine.getPool = () => ({
+    async query(opts) {
+      const sql = typeof opts === "string" ? opts : opts.sql;
+      executedSql.push(sql);
+      if (sql.includes("COUNT(*)")) {
+        return [[{ cnt: 59 }], []];
+      }
+      return [[[1], [2]], [{ name: "CustomerId", type: 3 }]];
+    },
+  });
+
+  await engine.getTableData(params, "Customer", 0, 10, undefined, undefined, 3000);
+  await engine.countTableRows(params, "Customer", 4500);
+
+  assert.equal(
+    executedSql[0].startsWith("SET STATEMENT max_statement_time=3 FOR SELECT "),
+    true
+  );
+  assert.equal(
+    executedSql[1],
+    "SET STATEMENT max_statement_time=4.5 FOR SELECT COUNT(*) AS cnt FROM `Customer`"
   );
 });
 

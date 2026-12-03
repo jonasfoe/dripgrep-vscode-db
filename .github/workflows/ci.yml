@@ -72,6 +72,50 @@ jobs:
           DRIPGREP_TEST_MYSQL_USER: test
           DRIPGREP_TEST_MYSQL_PASSWORD: test
 
+  mariadb-integration:
+    runs-on: ubuntu-latest
+
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: chinook
+          MARIADB_USER: test
+          MARIADB_PASSWORD: test
+        ports:
+          - "3306:3306"
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run build
+      - run: node test/seed-ci-mysql.mjs
+        env:
+          DRIPGREP_TEST_MYSQL_HOST: 127.0.0.1
+          DRIPGREP_TEST_MYSQL_PORT: 3306
+          DRIPGREP_TEST_MYSQL_DB: chinook
+          DRIPGREP_TEST_MYSQL_USER: test
+          DRIPGREP_TEST_MYSQL_PASSWORD: test
+      - run: npm test
+        env:
+          DRIPGREP_TEST_MYSQL_HOST: 127.0.0.1
+          DRIPGREP_TEST_MYSQL_PORT: 3306
+          DRIPGREP_TEST_MYSQL_DB: chinook
+          DRIPGREP_TEST_MYSQL_USER: test
+          DRIPGREP_TEST_MYSQL_PASSWORD: test
+
   postgres-integration:
     runs-on: ubuntu-latest
 

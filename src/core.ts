@@ -20,5 +20,10 @@ export {
   deliverCredentialsToRecipient,
   isTrustedCredentialRecipient,
 } from "./credentialHandoff";
-export { isReadOnlySql, MysqlEngine } from "./mysqlEngine";
+export {
+  buildTimedSelectSql,
+  isMariaDbVersion,
+  isReadOnlySql,
+  MysqlEngine,
+} from "./mysqlEngine";
 export { PostgresEngine } from "./postgresEngine";

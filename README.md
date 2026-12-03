@@ -52,10 +52,10 @@
 
 ## Features
 
-- **Single shared connection store** — Add and test MySQL and PostgreSQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.
+- **Single shared connection store** — Add and test MySQL, MariaDB, and PostgreSQL connections via the **DripDB Connections** Explorer view (`dripgrepDb.addConnection`, `dripgrepDb.manageConnections`), with passwords stored in VS Code `SecretStorage` (`context.secrets`) and never written to `settings.json`, URIs, or CLI args.
 - **`dataSearchSource` v1 (`dripgrep.dripgrep`)** — Surfaces saved connections in DripGrep's **`Formats ▾`** popout (with per-connection toggles and a `↗` button to open directly in DripView):
   - **`Text / Regex` mode:** Searches cached `INFORMATION_SCHEMA` metadata (`Schema` / `All` scopes) with zero table scans; supports empty / `.` schema browsing across all tables and columns.
-  - **`Col : Value` mode:** Executes read-only, parameterized `WHERE col = ?` / `$1` (or `LIKE`/`ILIKE`) queries on Enter with `MAX_EXECUTION_TIME` / `statement_timeout` timeouts, automatic type filtering (skipping incompatible/binary columns), bare-`*` wildcard protection, and optional `dripgrepDb.indexedColumnsOnly` / `dripgrepDb.maxUnindexedTableRows` guardrails.
+  - **`Col : Value` mode:** Executes read-only, parameterized `WHERE col = ?` / `$1` (or `LIKE`/`ILIKE`) queries on Enter with `MAX_EXECUTION_TIME` / `max_statement_time` / `statement_timeout` timeouts, automatic type filtering (skipping incompatible/binary columns), bare-`*` wildcard protection, and optional `dripgrepDb.indexedColumnsOnly` / `dripgrepDb.maxUnindexedTableRows` guardrails.
 - **`dataConnectionProvider` v1 (`dripgrep.dripview`)** — Resolves `dripdb://mysql/<id>` and `dripdb://postgres/<id>` URIs in-process for DripView via a push-only trusted-recipient credential handoff (`deliverCredentials` → `dripgrep.dripview`, configurable via `dripgrepDb.trustedCredentialExtensions`; passwords are never exposed on a public pull API), plus parameterized native `mysql2` and `pg` read-only fallbacks (`getTableData(..., where)` with `LIMIT + 1` large-table-safe estimated counts, `describeTable`, and on-demand `countTableRows`).
 
 ## Drip Ecosystem
@@ -71,7 +71,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 
 ## Settings
 
-- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` / `statement_timeout` timeout in ms.
+- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` (MySQL) / `max_statement_time` (MariaDB) / `statement_timeout` (PostgreSQL) timeout in ms.
 - `dripgrepDb.indexedColumnsOnly` (default `false`) — Skip unindexed columns in `Col : Value` searches.
 - `dripgrepDb.maxUnindexedTableRows` (default `500000`) — Skip unindexed columns on large tables (`0` disables).
 - `dripgrepDb.maxMatchesPerTable` (default `100`) — Max rows returned per table/column query.

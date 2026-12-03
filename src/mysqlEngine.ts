@@ -346,9 +346,27 @@ export function isReadOnlySql(sql: string): boolean {
   );
 }
 
+export function isMariaDbVersion(version: string): boolean {
+  return version.toLowerCase().includes("mariadb");
+}
+
+export function buildTimedSelectSql(
+  selectBody: string,
+  timeoutMs: number,
+  isMariaDb: boolean
+): string {
+  const safeMs = Math.max(500, Math.floor(timeoutMs));
+  if (isMariaDb) {
+    const seconds = Number((safeMs / 1000).toFixed(3));
+    return `SET STATEMENT max_statement_time=${seconds} FOR SELECT ${selectBody}`;
+  }
+  return `SELECT /*+ MAX_EXECUTION_TIME(${safeMs}) */ ${selectBody}`;
+}
+
 export class MysqlEngine {
   private readonly pools = new Map<string, PoolEntry>();
   private readonly catalogs = new Map<string, CatalogInfo>();
+  private readonly serverFlavors = new Map<string, boolean>();
 
   private getPool(params: MysqlConnectionParams): mysql.Pool {
     const sig = connectionSignature(params);
@@ -360,6 +378,7 @@ export class MysqlEngine {
       void existing.pool.end().catch(() => {});
       this.pools.delete(params.id);
       this.catalogs.delete(params.id);
+      this.serverFlavors.delete(params.id);
     }
 
     const pool = mysql.createPool({
@@ -389,6 +408,7 @@ export class MysqlEngine {
 
   public async closePool(id: string): Promise<void> {
     this.catalogs.delete(id);
+    this.serverFlavors.delete(id);
     const entry = this.pools.get(id);
     if (!entry) return;
     this.pools.delete(id);
@@ -397,6 +417,7 @@ export class MysqlEngine {
 
   public async disposeAll(): Promise<void> {
     this.catalogs.clear();
+    this.serverFlavors.clear();
     const entries = [...this.pools.values()];
     this.pools.clear();
     await Promise.all(entries.map((e) => e.pool.end().catch(() => {})));
@@ -418,12 +439,14 @@ export class MysqlEngine {
       const [verRows] = await conn.query<mysql.RowDataPacket[]>(
         "SELECT VERSION() AS ver, DATABASE() AS db"
       );
+      const versionStr = String(verRows[0]?.ver ?? "unknown");
+      this.serverFlavors.set(params.id, isMariaDbVersion(versionStr));
       const [cntRows] = await conn.query<mysql.RowDataPacket[]>(
         "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')",
         [params.database]
       );
       return {
-        version: String(verRows[0]?.ver ?? "unknown"),
+        version: versionStr,
         database: String(verRows[0]?.db ?? params.database),
         tableCount: Number(cntRows[0]?.cnt ?? 0),
       };
@@ -447,7 +470,7 @@ export class MysqlEngine {
     }
 
     const pool = this.getPool(params);
-    const [[tableRows], [colRows], [statRows]] = await Promise.all([
+    const [[tableRows], [colRows], [statRows], [verRows]] = await Promise.all([
       pool.query<mysql.RowDataPacket[]>(
         `SELECT TABLE_NAME AS tableName, COALESCE(TABLE_ROWS, 0) AS estRows
          FROM INFORMATION_SCHEMA.TABLES
@@ -469,7 +492,13 @@ export class MysqlEngine {
          WHERE TABLE_SCHEMA = ? AND SEQ_IN_INDEX = 1`,
         [params.database]
       ),
+      pool
+        .query<mysql.RowDataPacket[]>("SELECT VERSION() AS ver")
+        .catch(() => [[]] as unknown as [mysql.RowDataPacket[], mysql.FieldPacket[]]),
     ]);
+    if (Array.isArray(verRows) && verRows[0]?.ver !== undefined) {
+      this.serverFlavors.set(params.id, isMariaDbVersion(String(verRows[0].ver)));
+    }
 
     const indexedSet = new Set<string>();
     for (const r of statRows) {
@@ -714,7 +743,12 @@ export class MysqlEngine {
               const qTable = quoteMysqlIdent(task.table.name);
               const qCol = quoteMysqlIdent(task.col.column);
               const escapeClause = task.op === "LIKE" ? " ESCAPE '\\\\'" : "";
-              const sql = `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ ${qCol} AS __val FROM ${qTable} WHERE ${qCol} ${task.op} ?${escapeClause} LIMIT ?`;
+              const isMariaDb = this.serverFlavors.get(params.id) === true;
+              const sql = buildTimedSelectSql(
+                `${qCol} AS __val FROM ${qTable} WHERE ${qCol} ${task.op} ?${escapeClause} LIMIT ?`,
+                timeoutMs,
+                isMariaDb
+              );
 
               try {
                 const [rows] = await pool.query<mysql.RowDataPacket[]>({
@@ -886,10 +920,15 @@ export class MysqlEngine {
     const offset = safePage * safeSize;
 
     const pool = this.getPool(params);
+    const isMariaDb = this.serverFlavors.get(params.id) === true;
     const start = performance.now();
 
     const [rows, fields] = await pool.query<mysql.RowDataPacket[]>({
-      sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ * FROM ${qTable}${whereClause}${orderClause} LIMIT ? OFFSET ?`,
+      sql: buildTimedSelectSql(
+        `* FROM ${qTable}${whereClause}${orderClause} LIMIT ? OFFSET ?`,
+        timeoutMs,
+        isMariaDb
+      ),
       values: [...whereValues, safeSize + 1, offset],
       rowsAsArray: true,
       timeout: timeoutMs + 1000,
@@ -935,7 +974,11 @@ export class MysqlEngine {
       totalRowsEstimated = true;
       try {
         const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
-          sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}${whereClause}`,
+          sql: buildTimedSelectSql(
+            `COUNT(*) AS cnt FROM ${qTable}${whereClause}`,
+            timeoutMs,
+            isMariaDb
+          ),
           values: whereValues,
           timeout: timeoutMs + 1000,
         });
@@ -974,9 +1017,10 @@ export class MysqlEngine {
     }
 
     const pool = this.getPool(params);
+    const isMariaDb = this.serverFlavors.get(params.id) === true;
     const qTable = quoteMysqlIdent(tableInfo.name);
     const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
-      sql: `SELECT /*+ MAX_EXECUTION_TIME(${timeoutMs}) */ COUNT(*) AS cnt FROM ${qTable}`,
+      sql: buildTimedSelectSql(`COUNT(*) AS cnt FROM ${qTable}`, timeoutMs, isMariaDb),
       timeout: timeoutMs + 1000,
     });
     const count = Number(cntRows[0]?.cnt ?? 0);
@@ -1027,10 +1071,38 @@ export class MysqlEngine {
     }
 
     const pool = this.getPool(params);
+    let isMariaDb = this.serverFlavors.get(params.id);
     const conn = await pool.getConnection();
     const start = performance.now();
+    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs));
+    let appliedSessionVar: "max_statement_time" | "max_execution_time" | null = null;
 
     try {
+      if (isMariaDb === undefined) {
+        try {
+          const [verRows] = await conn.query<mysql.RowDataPacket[]>(
+            "SELECT VERSION() AS ver"
+          );
+          isMariaDb = isMariaDbVersion(String(verRows[0]?.ver ?? ""));
+          this.serverFlavors.set(params.id, isMariaDb);
+        } catch {
+          isMariaDb = false;
+        }
+      }
+
+      try {
+        if (isMariaDb) {
+          const seconds = Number((safeTimeoutMs / 1000).toFixed(3));
+          await conn.query(`SET SESSION max_statement_time = ${seconds}`);
+          appliedSessionVar = "max_statement_time";
+        } else {
+          await conn.query(`SET SESSION max_execution_time = ${safeTimeoutMs}`);
+          appliedSessionVar = "max_execution_time";
+        }
+      } catch {
+        // Ignore if server version lacks the timeout variable; client timeout still applies.
+      }
+
       await conn.query("START TRANSACTION READ ONLY");
       const [rows, fields] = await conn.query<mysql.RowDataPacket[]>({
         sql,
@@ -1051,6 +1123,9 @@ export class MysqlEngine {
       };
     } finally {
       await conn.query("ROLLBACK").catch(() => {});
+      if (appliedSessionVar) {
+        await conn.query(`SET SESSION ${appliedSessionVar} = 0`).catch(() => {});
+      }
       conn.release();
     }
   }

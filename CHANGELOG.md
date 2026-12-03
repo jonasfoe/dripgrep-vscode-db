@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **MariaDB server-side timeout parity:** Automatically detects MariaDB via `SELECT VERSION()` and applies `SET STATEMENT max_statement_time=... FOR SELECT` / `SET SESSION max_statement_time` instead of MySQL's `MAX_EXECUTION_TIME` hint.
+
 ### Changed
 - **Amber/orange icon aligned with Drip Suite:** Updated the DripDB extension icon to use the warm amber/orange accent palette from the Drip Suite branding.
 - **DripDB MCP credential handoff support:** Added `dripgrep.dripdb-mcp` to the default `dripgrepDb.trustedCredentialExtensions` allowlist for push-only credential handoff.

@@ -6,6 +6,7 @@ import {
   DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
   deliverCredentialsToRecipient,
 } from "./credentialHandoff";
+import { openInDripView } from "./dripViewDeepLink";
 import { formatDripDbUri, parseDripDbUri } from "./glob";
 import { MysqlEngine, type SearchEngineOptions } from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
@@ -198,22 +199,11 @@ async function openUriInDripView(
   uriStr: string,
   table?: string
 ): Promise<void> {
-  const uri = vscode.Uri.parse(uriStr);
-  const commands = await vscode.commands.getCommands(true);
-  if (commands.includes("dripview.openAt")) {
-    await vscode.commands.executeCommand("dripview.openAt", uri, {
-      version: 1,
-      table,
-    });
-    return;
-  }
-  const choice = await vscode.window.showInformationMessage(
-    "Install DripView (dripgrep.dripview) to browse and query database connections in a table grid.",
-    "View DripView in Marketplace"
-  );
-  if (choice) {
-    await vscode.commands.executeCommand("extension.open", "dripgrep.dripview");
-  }
+  await openInDripView({
+    uri: vscode.Uri.parse(uriStr),
+    table,
+    host: vscode,
+  });
 }
 
 export function activate(context: vscode.ExtensionContext): DripGrepDbApi {

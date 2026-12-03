@@ -21,6 +21,11 @@ export {
   isTrustedCredentialRecipient,
 } from "./credentialHandoff";
 export {
+  DRIPVIEW_EXTENSION_ID,
+  DRIPVIEW_OPEN_AT_COMMAND,
+  openInDripView,
+} from "./dripViewDeepLink";
+export {
   buildTimedSelectSql,
   isMariaDbVersion,
   isReadOnlySql,

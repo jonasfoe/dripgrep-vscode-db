@@ -168,9 +168,10 @@
             "type": "string"
           },
           "default": [
-            "dripgrep.dripview"
+            "dripgrep.dripview",
+            "dripgrep.dripdb-mcp"
           ],
-          "description": "Extension IDs permitted to receive database credentials via push handoff (used by DripView for DuckDB ATTACH). Clear this list to restrict DripView to proxy-only read-only queries without sharing passwords."
+          "description": "Extension IDs permitted to receive database credentials via push handoff (used by DripView for DuckDB ATTACH and DripDB MCP for read-only MCP database access). Clear this list to restrict DripView to proxy-only read-only queries without sharing passwords."
         }
       }
     }

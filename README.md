@@ -75,7 +75,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 - `dripgrepDb.indexedColumnsOnly` (default `false`) — Skip unindexed columns in `Col : Value` searches.
 - `dripgrepDb.maxUnindexedTableRows` (default `500000`) — Skip unindexed columns on large tables (`0` disables).
 - `dripgrepDb.maxMatchesPerTable` (default `100`) — Max rows returned per table/column query.
-- `dripgrepDb.trustedCredentialExtensions` (default `["dripgrep.dripview"]`) — Extension IDs permitted to receive credentials via push handoff for DuckDB `ATTACH`; clear this list to force proxy-only queries without sharing passwords.
+- `dripgrepDb.trustedCredentialExtensions` (default `["dripgrep.dripview", "dripgrep.dripdb-mcp"]`) — Extension IDs permitted to receive credentials via push handoff for DuckDB `ATTACH` and DripDB MCP; clear this list to force proxy-only queries without sharing passwords.
 
 ## Development & Testing
 

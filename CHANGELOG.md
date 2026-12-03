@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Amber/orange icon aligned with Drip Suite:** Updated the DripDB extension icon to use the warm amber/orange accent palette from the Drip Suite branding.
+- **DripDB MCP credential handoff support:** Added `dripgrep.dripdb-mcp` to the default `dripgrepDb.trustedCredentialExtensions` allowlist for push-only credential handoff.
+
 ## [0.1.1] - 2026-12-01
 
 ### Changed

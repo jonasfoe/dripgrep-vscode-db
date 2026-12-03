@@ -115,6 +115,10 @@ test("deliverCredentialsToRecipient restricts push handoff to trusted extensions
     true
   );
   assert.equal(
+    isTrustedCredentialRecipient("dripgrep.dripdb-mcp", DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS),
+    true
+  );
+  assert.equal(
     isTrustedCredentialRecipient("evil.scraper", DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS),
     false
   );

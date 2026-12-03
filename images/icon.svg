@@ -7,9 +7,9 @@
     </linearGradient>
 
     <radialGradient id="ambient-glow" cx="256" cy="296" r="190" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22"/>
-      <stop offset="60%" stop-color="#06B6D4" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#F59E0B" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
     </radialGradient>
 
     <linearGradient id="side-header" x1="0" y1="88" x2="0" y2="132" gradientUnits="userSpaceOnUse">
@@ -23,38 +23,38 @@
     </linearGradient>
 
     <linearGradient id="col-header" x1="208" y1="88" x2="304" y2="132" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A5F3FC"/>
-      <stop offset="50%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
     </linearGradient>
 
     <linearGradient id="col-cell" x1="208" y1="148" x2="304" y2="208" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
     </linearGradient>
 
     <linearGradient id="col-drip" x1="256" y1="224" x2="256" y2="326" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22D3EE"/>
-      <stop offset="60%" stop-color="#06B6D4"/>
-      <stop offset="100%" stop-color="#0891B2"/>
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="60%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
     </linearGradient>
 
     <linearGradient id="drop-left" x1="216" y1="336" x2="256" y2="444" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ECFEFF"/>
-      <stop offset="45%" stop-color="#67E8F9"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="45%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
     </linearGradient>
 
     <linearGradient id="drop-right" x1="256" y1="336" x2="296" y2="444" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22D3EE"/>
-      <stop offset="55%" stop-color="#0891B2"/>
-      <stop offset="100%" stop-color="#0E7490"/>
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="55%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#B45309"/>
     </linearGradient>
 
     <linearGradient id="db-border" x1="156" y1="132" x2="356" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A5F3FC"/>
-      <stop offset="50%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
     </linearGradient>
 
     <clipPath id="drop-clip">
@@ -66,7 +66,7 @@
   <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-grad)"/>
   <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="2"/>
 
-  <!-- Subtle Cyan Ambient Glow -->
+  <!-- Subtle Amber Ambient Glow -->
   <circle cx="256" cy="296" r="190" fill="url(#ambient-glow)"/>
 
   <!-- Left Column -->
@@ -93,15 +93,15 @@
   <!-- DB Badge Overlay over Table -->
   <g>
     <rect x="150" y="130" width="212" height="114" rx="28" fill="#090E1A" fill-opacity="0.93" stroke="url(#db-border)" stroke-width="6"/>
-    <text x="256" y="216" text-anchor="middle" font-family="Inter, 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-weight="900" font-size="82" letter-spacing="4" fill="#ECFEFF">DB</text>
+    <text x="256" y="216" text-anchor="middle" font-family="Inter, 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif" font-weight="900" font-size="82" letter-spacing="4" fill="#FFFBEB">DB</text>
   </g>
 
   <!-- Faceted Geometric Droplet -->
   <g clip-path="url(#drop-clip)">
     <polygon points="256,334 210,390 210,450 256,450" fill="url(#drop-left)"/>
     <polygon points="256,334 302,390 302,450 256,450" fill="url(#drop-right)"/>
-    <polygon points="256,336 222,382 256,398" fill="#ECFEFF" fill-opacity="0.38"/>
-    <polygon points="256,398 294,388 256,446" fill="#0E7490" fill-opacity="0.45"/>
-    <line x1="256" y1="336" x2="256" y2="444" stroke="#ECFEFF" stroke-opacity="0.35" stroke-width="1.5"/>
+    <polygon points="256,336 222,382 256,398" fill="#FFFBEB" fill-opacity="0.38"/>
+    <polygon points="256,398 294,388 256,446" fill="#92400E" fill-opacity="0.45"/>
+    <line x1="256" y1="336" x2="256" y2="444" stroke="#FFFBEB" stroke-opacity="0.35" stroke-width="1.5"/>
   </g>
 </svg>

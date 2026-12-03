@@ -2,6 +2,7 @@ import type { DbConnectionParams } from "./types";
 
 export const DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS = [
   "dripgrep.dripview",
+  "dripgrep.dripdb-mcp",
 ] as const;
 
 export interface CredentialRecipientExports {

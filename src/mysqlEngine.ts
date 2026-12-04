@@ -383,12 +383,13 @@ export class MysqlEngine {
       user: params.user,
       password: params.password,
       ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
+      ...(params.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
       connectTimeout: 5000,
       waitForConnections: true,
       connectionLimit: 4,
       dateStrings: true,
       supportBigNumbers: true,
-    });
+    } as mysql.PoolOptions);
     this.pools.set(params.id, { signature: sig, pool });
     return pool;
   }
@@ -428,8 +429,9 @@ export class MysqlEngine {
       user: params.user,
       password: params.password,
       ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
+      ...(params.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
       connectTimeout: 5000,
-    });
+    } as mysql.ConnectionOptions);
     try {
       const [verRows] = await conn.query<mysql.RowDataPacket[]>(
         "SELECT VERSION() AS ver, DATABASE() AS db"

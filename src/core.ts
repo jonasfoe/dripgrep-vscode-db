@@ -32,3 +32,13 @@ export {
   MysqlEngine,
 } from "./mysqlEngine";
 export { PostgresEngine } from "./postgresEngine";
+export {
+  buildMysqlTlsOptions,
+  buildPostgresTlsConfig,
+  computeCertFingerprint256,
+  formatCertificateInfo,
+  normalizeCertFingerprint256,
+  PinnedPostgresTlsStream,
+  probeServerCertificate,
+  verifyPeerCertificatePin,
+} from "./tls";

@@ -10,6 +10,7 @@ import { openInDripView } from "./dripViewDeepLink";
 import { formatDripDbUri, parseDripDbUri } from "./glob";
 import { MysqlEngine, type SearchEngineOptions } from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
+import { probeServerCertificate } from "./tls";
 import type {
   ConnectionMetadata,
   DataSearchSourceConnection,
@@ -41,6 +42,99 @@ function engineFor(
   postgresEngine: PostgresEngine
 ): MysqlEngine | PostgresEngine {
   return dialect === "postgres" ? postgresEngine : mysqlEngine;
+}
+
+interface TlsSelectionResult {
+  ssl: SslMode;
+  sslCertFingerprint256?: string;
+  sslCertSummary?: string;
+}
+
+async function promptTlsModeAndPin(opts: {
+  dialect: DbDialect;
+  host: string;
+  port: number;
+  title: string;
+}): Promise<TlsSelectionResult | undefined> {
+  const label = dialectLabel(opts.dialect);
+  const sslPick = await vscode.window.showQuickPick(
+    [
+      {
+        label: "$(shield) Verify public certificate (CA)",
+        description:
+          "Strictest — verify TLS certificate against trusted CAs & hostname (default)",
+        mode: "require" as SslMode,
+      },
+      {
+        label: "$(lock) Encrypt & pin server certificate",
+        description:
+          "Require TLS and lock to the server certificate encountered on setup",
+        mode: "pin-cert" as SslMode,
+      },
+      {
+        label: "$(unlock) Disable TLS (unencrypted)",
+        description: "Plaintext — use only on localhost or an encrypted tunnel",
+        mode: "disable" as SslMode,
+      },
+    ],
+    {
+      title: opts.title,
+      placeHolder: "Select TLS / SSL verification mode",
+      ignoreFocusOut: true,
+    }
+  );
+  if (!sslPick) return undefined;
+
+  if (sslPick.mode !== "pin-cert") {
+    return { ssl: sslPick.mode };
+  }
+
+  let probed;
+  try {
+    probed = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Probing TLS certificate from ${label} server ${opts.host}:${opts.port}...`,
+      },
+      () =>
+        probeServerCertificate({
+          dialect: opts.dialect,
+          host: opts.host,
+          port: opts.port,
+          timeoutMs: 5000,
+        })
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    void vscode.window.showErrorMessage(
+      `Could not probe server TLS certificate: ${msg}`
+    );
+    return undefined;
+  }
+
+  const validRange =
+    probed.validFrom || probed.validTo
+      ? `${probed.validFrom || "?"} → ${probed.validTo || "?"}`
+      : "unknown";
+  const confirm = await vscode.window.showInformationMessage(
+    `Lock ${label} connection (${opts.host}:${opts.port}) to this certificate?\n\n` +
+      `SHA-256: ${probed.fingerprint256}\n` +
+      `Subject: ${probed.subject}\n` +
+      `Issuer: ${probed.issuer}\n` +
+      `Valid: ${validRange}\n\n` +
+      `Future connections in DripDB and DripDB MCP will reject any other certificate.`,
+    { modal: true },
+    "Trust & Pin Certificate"
+  );
+  if (confirm !== "Trust & Pin Certificate") {
+    return undefined;
+  }
+
+  return {
+    ssl: "pin-cert",
+    sslCertFingerprint256: probed.fingerprint256,
+    sslCertSummary: probed.summary,
+  };
 }
 
 async function promptAddConnection(
@@ -124,19 +218,13 @@ async function promptAddConnection(
   });
   if (password === undefined) return undefined;
 
-  const sslPick = await vscode.window.showQuickPick(
-    [
-      { label: "disable", description: "No TLS (local / trusted tunnel)" },
-      { label: "require", description: "Verify server TLS certificate" },
-      { label: "skip-verify", description: "Encrypt with TLS without CA check" },
-    ],
-    {
-      title: `Add ${label} Connection (7/7): TLS / SSL Mode`,
-      placeHolder: "Choose SSL mode",
-      ignoreFocusOut: true,
-    }
-  );
-  if (!sslPick) return undefined;
+  const tlsChoice = await promptTlsModeAndPin({
+    dialect,
+    host: host.trim(),
+    port,
+    title: `Add ${label} Connection (7/7): TLS / SSL Mode`,
+  });
+  if (!tlsChoice) return undefined;
 
   const defaultName = `${database.trim()} (${host.trim()})`;
   const name = await vscode.window.showInputBox({
@@ -156,7 +244,13 @@ async function promptAddConnection(
     port,
     database: database.trim(),
     user: user.trim(),
-    ssl: sslPick.label as SslMode,
+    ssl: tlsChoice.ssl,
+    ...(tlsChoice.sslCertFingerprint256
+      ? {
+          sslCertFingerprint256: tlsChoice.sslCertFingerprint256,
+          sslCertSummary: tlsChoice.sslCertSummary,
+        }
+      : {}),
     defaultEnabled: true,
   };
 
@@ -262,6 +356,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         [
           { label: "$(table) Open in DripView", id: "open" },
           { label: "$(plug) Test Connection", id: "test" },
+          { label: "$(shield) Configure TLS / Re-pin Certificate", id: "tls" },
           { label: "$(refresh) Refresh Cached Schema", id: "refresh" },
           { label: "$(trash) Delete Connection", id: "delete" },
         ],
@@ -282,6 +377,48 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
             conn,
           } satisfies DbTreeNode);
           break;
+        case "tls": {
+          const updatedTls = await promptTlsModeAndPin({
+            dialect: conn.dialect,
+            host: conn.host,
+            port: conn.port,
+            title: `${conn.name}: Configure TLS / SSL Mode`,
+          });
+          if (!updatedTls) break;
+          const {
+            sslCertFingerprint256: _oldFp,
+            sslCertSummary: _oldSummary,
+            ...restMeta
+          } = conn;
+          const updatedMeta: ConnectionMetadata = {
+            ...restMeta,
+            ssl: updatedTls.ssl,
+            ...(updatedTls.sslCertFingerprint256
+              ? {
+                  sslCertFingerprint256: updatedTls.sslCertFingerprint256,
+                  sslCertSummary: updatedTls.sslCertSummary,
+                }
+              : {}),
+          };
+          const eng = engineFor(conn.dialect, mysqlEngine, postgresEngine);
+          await eng.closePool(conn.id);
+          await store.save(updatedMeta);
+          const refreshedParams = await store.getWithSecret(conn.id);
+          if (refreshedParams) {
+            try {
+              const res = await eng.testConnection(refreshedParams);
+              void vscode.window.showInformationMessage(
+                `${conn.name}: TLS updated (${dialectLabel(refreshedParams.dialect)} ${res.version}, ${res.tableCount} tables).`
+              );
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              void vscode.window.showErrorMessage(
+                `${conn.name}: TLS setting saved, but test failed: ${msg}`
+              );
+            }
+          }
+          break;
+        }
         case "refresh":
           await vscode.commands.executeCommand("dripgrepDb.refreshSchema", {
             kind: "connection",

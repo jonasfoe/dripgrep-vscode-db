@@ -21,6 +21,18 @@ function dialectLabel(dialect: DbDialect): string {
   return dialect === "postgres" ? "PostgreSQL" : "MySQL";
 }
 
+function formatTlsBadge(conn: ConnectionMetadata): string {
+  if (conn.ssl === "require") return "TLS: CA-verified";
+  if (conn.ssl === "pin-cert") {
+    const shortFp = conn.sslCertFingerprint256
+      ? conn.sslCertFingerprint256.slice(0, 17)
+      : "missing pin";
+    return `TLS: Pinned (${shortFp}…)`;
+  }
+  if (conn.ssl === "skip-verify") return "TLS: Skip-verify (legacy)";
+  return "TLS: Disabled";
+}
+
 export class ConnectionsTreeProvider
   implements vscode.TreeDataProvider<DbTreeNode>, vscode.Disposable
 {
@@ -51,7 +63,7 @@ export class ConnectionsTreeProvider
       item.id = `conn:${node.conn.id}`;
       item.contextValue = "connection";
       item.description = `${node.conn.user}@${node.conn.host}:${node.conn.port}/${node.conn.database}`;
-      item.tooltip = `${dialectLabel(node.conn.dialect)} (${item.description})`;
+      item.tooltip = `${dialectLabel(node.conn.dialect)} (${item.description}) · ${formatTlsBadge(node.conn)}`;
       item.iconPath = new vscode.ThemeIcon("database");
       return item;
     }

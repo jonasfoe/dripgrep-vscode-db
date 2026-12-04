@@ -23,8 +23,8 @@ import type {
   RemoteSchemaInfo,
   RemoteWhereFilter,
   SearchEvent,
-  SslMode,
 } from "./types";
+import { buildPostgresTlsConfig } from "./tls";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const QUERY_CONCURRENCY = 3;
@@ -73,14 +73,6 @@ interface PoolEntry {
   pool: Pool;
 }
 
-function buildSslOption(
-  ssl: SslMode
-): boolean | { rejectUnauthorized: boolean } | undefined {
-  if (ssl === "disable") return undefined;
-  if (ssl === "require") return { rejectUnauthorized: true };
-  return { rejectUnauthorized: false };
-}
-
 function connectionSignature(params: DbConnectionParams): string {
   return JSON.stringify([
     params.host,
@@ -89,6 +81,7 @@ function connectionSignature(params: DbConnectionParams): string {
     params.user,
     params.password,
     params.ssl,
+    params.sslCertFingerprint256 ?? "",
   ]);
 }
 
@@ -232,13 +225,14 @@ export class PostgresEngine {
       this.catalogs.delete(params.id);
     }
 
+    const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
     const pool = new Pool({
       host: params.host,
       port: params.port,
       database: params.database,
       user: params.user,
       password: params.password,
-      ssl: buildSslOption(params.ssl),
+      ...pgTls,
       connectionTimeoutMillis: 5000,
       max: 4,
       types: CUSTOM_PG_TYPES,
@@ -273,13 +267,14 @@ export class PostgresEngine {
   public async testConnection(
     params: DbConnectionParams
   ): Promise<TestConnectionResult> {
+    const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
     const client = new Client({
       host: params.host,
       port: params.port,
       database: params.database,
       user: params.user,
       password: params.password,
-      ssl: buildSslOption(params.ssl),
+      ...pgTls,
       connectionTimeoutMillis: 5000,
     });
     await client.connect();

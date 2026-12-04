@@ -22,8 +22,8 @@ import type {
   RemoteSchemaInfo,
   RemoteWhereFilter,
   SearchEvent,
-  SslMode,
 } from "./types";
+import { buildMysqlTlsOptions } from "./tls";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const QUERY_CONCURRENCY = 3;
@@ -47,12 +47,6 @@ interface PoolEntry {
   pool: mysql.Pool;
 }
 
-function buildSslOption(ssl: SslMode): mysql.SslOptions | undefined {
-  if (ssl === "disable") return undefined;
-  if (ssl === "require") return { rejectUnauthorized: true };
-  return { rejectUnauthorized: false };
-}
-
 function connectionSignature(params: MysqlConnectionParams): string {
   return JSON.stringify([
     params.host,
@@ -61,6 +55,7 @@ function connectionSignature(params: MysqlConnectionParams): string {
     params.user,
     params.password,
     params.ssl,
+    params.sslCertFingerprint256 ?? "",
   ]);
 }
 
@@ -387,7 +382,7 @@ export class MysqlEngine {
       database: params.database,
       user: params.user,
       password: params.password,
-      ssl: buildSslOption(params.ssl),
+      ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
       connectTimeout: 5000,
       waitForConnections: true,
       connectionLimit: 4,
@@ -432,7 +427,7 @@ export class MysqlEngine {
       database: params.database,
       user: params.user,
       password: params.password,
-      ssl: buildSslOption(params.ssl),
+      ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
       connectTimeout: 5000,
     });
     try {

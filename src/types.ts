@@ -1,6 +1,6 @@
 export type DbDialect = "mysql" | "postgres";
 
-export type SslMode = "disable" | "require" | "skip-verify";
+export type SslMode = "require" | "pin-cert" | "disable" | "skip-verify";
 
 export interface ConnectionMetadata {
   id: string;
@@ -11,6 +11,8 @@ export interface ConnectionMetadata {
   database: string;
   user: string;
   ssl: SslMode;
+  sslCertFingerprint256?: string;
+  sslCertSummary?: string;
   defaultEnabled: boolean;
 }
 

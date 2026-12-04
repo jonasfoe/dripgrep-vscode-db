@@ -72,6 +72,12 @@ async function promptTlsModeAndPin(opts: {
         mode: "pin-cert" as SslMode,
       },
       {
+        label: "$(warning) Encrypt without cert verification (skip-verify)",
+        description:
+          "Encrypted TLS, no CA/hostname check — for controlled networks & DuckDB MySQL ATTACH",
+        mode: "skip-verify" as SslMode,
+      },
+      {
         label: "$(unlock) Disable TLS (unencrypted)",
         description: "Plaintext — use only on localhost or an encrypted tunnel",
         mode: "disable" as SslMode,

@@ -29,7 +29,7 @@ function formatTlsBadge(conn: ConnectionMetadata): string {
       : "missing pin";
     return `TLS: Pinned (${shortFp}…)`;
   }
-  if (conn.ssl === "skip-verify") return "TLS: Skip-verify (legacy)";
+  if (conn.ssl === "skip-verify") return "TLS: Encrypted (skip-verify)";
   return "TLS: Disabled";
 }
 

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Trust-On-First-Use (TOFU) TLS certificate pinning:** Added **Encrypt & pin server certificate** (`pin-cert`) to the connection setup and **DripDB: Manage Connections → Configure TLS / Re-pin Certificate** flows, probing the database server's TLS certificate pre-auth, confirming its SHA-256 fingerprint, and enforcing it before credentials are sent (and forwarding the pin to DripDB MCP).
 
 ### Changed
-- **Hardened TLS defaults (`require` first):** Connection setup now defaults to strict CA + hostname verification (`Verify public certificate (CA)`), moves **Encrypt & pin server certificate** second, and puts unencrypted connections (`Disable TLS`) last (removing `skip-verify` from setup QuickPicks while retaining runtime compatibility for existing saved connections).
+- **Hardened TLS defaults (`require` first):** Connection setup now defaults to strict CA + hostname verification (`Verify public certificate (CA)`), followed by **Encrypt & pin server certificate** (`pin-cert`), **Encrypt without cert verification** (`skip-verify`, for controlled networks and DuckDB MySQL `ATTACH`), and unencrypted connections (`Disable TLS`) last.
 - **Strict MySQL identity verification:** `mysql2` connections in `require` mode now enforce hostname verification (`verifyIdentity: true`, TLS 1.2+).
 
 ## [0.2.0] - 2026-12-04

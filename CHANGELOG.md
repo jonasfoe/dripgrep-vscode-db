@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 ### Added
 - **MariaDB server-side timeout parity:** Automatically detects MariaDB via `SELECT VERSION()` and applies `SET STATEMENT max_statement_time=... FOR SELECT` / `SET SESSION max_statement_time` instead of MySQL's `MAX_EXECUTION_TIME` hint.
 

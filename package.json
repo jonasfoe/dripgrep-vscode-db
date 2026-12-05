@@ -185,7 +185,7 @@
     "vscode:prepublish": "node esbuild.config.js --production"
   },
   "dependencies": {
-    "mysql2": "^3.25.0",
+    "mysql2": "^3.26.0",
     "pg": "^8.13.1"
   },
   "devDependencies": {

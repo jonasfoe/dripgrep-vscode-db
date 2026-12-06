@@ -2,7 +2,7 @@
   "name": "dripdb",
   "displayName": "DripDB — Database Connections for DripGrep & DripView",
   "description": "Manage MySQL and PostgreSQL connections securely and search/browse live databases inside DripGrep and DripView",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "dripgrep",
   "license": "MIT",
   "icon": "images/icon.png",

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
 ### Added
 - **Connection-string URI paste in Add Connection wizard:** Step 1 of **DripDB: Add Database Connection** now supports pasting a `mysql://`, `mariadb://`, or `postgres://` (`postgresql://`) URI to pre-fill engine, host, port, database, credentials, and `sslmode`, prompting only for any omitted fields before testing and saving to `SecretStorage`.
 

@@ -1,6 +1,7 @@
 import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
+import { parseConnectionUri } from "./connectionUri";
 import { ConnectionsTreeProvider, type DbTreeNode } from "./connectionsTree";
 import {
   DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
@@ -153,89 +154,153 @@ async function promptAddConnection(
       {
         label: "MySQL",
         description: "MySQL 8.x / MariaDB (port 3306)",
+        mode: "manual" as const,
         dialect: "mysql" as DbDialect,
       },
       {
         label: "PostgreSQL",
         description: "PostgreSQL 14+ (port 5432)",
+        mode: "manual" as const,
         dialect: "postgres" as DbDialect,
+      },
+      {
+        label: "$(link) Paste Connection String (URI)...",
+        description: "Pre-fill from a mysql://, mariadb://, or postgres:// URI",
+        mode: "uri" as const,
       },
     ],
     {
-      title: "Add Database Connection (1/7): Engine",
-      placeHolder: "Select database type",
+      title: "Add Database Connection (1/7): Engine or URI",
+      placeHolder: "Select database type or paste a connection URI",
       ignoreFocusOut: true,
     }
   );
   if (!dialectPick) return undefined;
 
-  const dialect = dialectPick.dialect;
+  let dialect: DbDialect;
+  let host: string;
+  let port: number;
+  let database: string | undefined;
+  let user: string | undefined;
+  let password: string | undefined;
+  let tlsChoice: TlsSelectionResult | undefined;
+
+  if (dialectPick.mode === "uri") {
+    const uriInput = await vscode.window.showInputBox({
+      title: "Add Database Connection: Paste Connection String",
+      prompt:
+        "Paste a mysql://, mariadb://, or postgres:// URI (input is masked; credentials stay in SecretStorage)",
+      placeHolder: "postgresql://user:password@host:5432/database?sslmode=require",
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (v) => {
+        try {
+          parseConnectionUri(v);
+          return undefined;
+        } catch (err: unknown) {
+          return err instanceof Error ? err.message : "Invalid connection URI";
+        }
+      },
+    });
+    if (uriInput === undefined) return undefined;
+
+    const parsed = parseConnectionUri(uriInput);
+    dialect = parsed.dialect;
+    host = parsed.host;
+    port = parsed.port;
+    database = parsed.database;
+    user = parsed.user;
+    password = parsed.password;
+    if (parsed.ssl) {
+      tlsChoice = { ssl: parsed.ssl };
+    }
+  } else {
+    dialect = dialectPick.dialect;
+    const label = dialectLabel(dialect);
+    const defaultPort = dialect === "postgres" ? "5432" : "3306";
+
+    const hostInput = await vscode.window.showInputBox({
+      title: `Add ${label} Connection (2/7): Host`,
+      prompt: `${label} server hostname or IP address`,
+      value: "127.0.0.1",
+      ignoreFocusOut: true,
+      validateInput: (v) => (v.trim() ? undefined : "Host is required"),
+    });
+    if (hostInput === undefined) return undefined;
+    host = hostInput.trim();
+
+    const portStr = await vscode.window.showInputBox({
+      title: `Add ${label} Connection (3/7): Port`,
+      prompt: `${label} port`,
+      value: defaultPort,
+      ignoreFocusOut: true,
+      validateInput: (v) => {
+        const n = Number.parseInt(v.trim(), 10);
+        return Number.isInteger(n) && n >= 1 && n <= 65535
+          ? undefined
+          : "Enter a valid port (1-65535)";
+      },
+    });
+    if (portStr === undefined) return undefined;
+    port = Number.parseInt(portStr.trim(), 10);
+  }
+
   const label = dialectLabel(dialect);
-  const defaultPort = dialect === "postgres" ? "5432" : "3306";
   const defaultUser = dialect === "postgres" ? "postgres" : "root";
 
-  const host = await vscode.window.showInputBox({
-    title: `Add ${label} Connection (2/7): Host`,
-    prompt: `${label} server hostname or IP address`,
-    value: "127.0.0.1",
-    ignoreFocusOut: true,
-    validateInput: (v) => (v.trim() ? undefined : "Host is required"),
-  });
-  if (host === undefined) return undefined;
+  if (!database) {
+    const dbInput = await vscode.window.showInputBox({
+      title: `Add ${label} Connection (4/7): Database`,
+      prompt: "Target database name",
+      placeHolder: "e.g. chinook",
+      ignoreFocusOut: true,
+      validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
+    });
+    if (dbInput === undefined) return undefined;
+    database = dbInput.trim();
+  }
 
-  const portStr = await vscode.window.showInputBox({
-    title: `Add ${label} Connection (3/7): Port`,
-    prompt: `${label} port`,
-    value: defaultPort,
-    ignoreFocusOut: true,
-    validateInput: (v) => {
-      const n = Number.parseInt(v.trim(), 10);
-      return Number.isInteger(n) && n >= 1 && n <= 65535
-        ? undefined
-        : "Enter a valid port (1-65535)";
-    },
-  });
-  if (portStr === undefined) return undefined;
-  const port = Number.parseInt(portStr.trim(), 10);
+  if (!user) {
+    const userInput = await vscode.window.showInputBox({
+      title: `Add ${label} Connection (5/7): Username`,
+      prompt: `${label} username`,
+      value: defaultUser,
+      ignoreFocusOut: true,
+      validateInput: (v) => (v.trim() ? undefined : "Username is required"),
+    });
+    if (userInput === undefined) return undefined;
+    user = userInput.trim();
+  }
 
-  const database = await vscode.window.showInputBox({
-    title: `Add ${label} Connection (4/7): Database`,
-    prompt: "Target database name",
-    placeHolder: "e.g. chinook",
-    ignoreFocusOut: true,
-    validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
-  });
-  if (database === undefined) return undefined;
+  if (password === undefined) {
+    const pwInput = await vscode.window.showInputBox({
+      title: `Add ${label} Connection (6/7): Password`,
+      prompt: "Password (stored securely in VS Code SecretStorage)",
+      password: true,
+      ignoreFocusOut: true,
+    });
+    if (pwInput === undefined) return undefined;
+    password = pwInput;
+  }
 
-  const user = await vscode.window.showInputBox({
-    title: `Add ${label} Connection (5/7): Username`,
-    prompt: `${label} username`,
-    value: defaultUser,
-    ignoreFocusOut: true,
-    validateInput: (v) => (v.trim() ? undefined : "Username is required"),
-  });
-  if (user === undefined) return undefined;
+  if (!tlsChoice) {
+    tlsChoice = await promptTlsModeAndPin({
+      dialect,
+      host,
+      port,
+      title: `Add ${label} Connection (7/7): TLS / SSL Mode`,
+    });
+    if (!tlsChoice) return undefined;
+  }
 
-  const password = await vscode.window.showInputBox({
-    title: `Add ${label} Connection (6/7): Password`,
-    prompt: "Password (stored securely in VS Code SecretStorage)",
-    password: true,
-    ignoreFocusOut: true,
-  });
-  if (password === undefined) return undefined;
-
-  const tlsChoice = await promptTlsModeAndPin({
-    dialect,
-    host: host.trim(),
-    port,
-    title: `Add ${label} Connection (7/7): TLS / SSL Mode`,
-  });
-  if (!tlsChoice) return undefined;
-
-  const defaultName = `${database.trim()} (${host.trim()})`;
+  const defaultName = `${database} (${host})`;
+  const summaryPrompt =
+    dialectPick.mode === "uri"
+      ? `Friendly label shown in DripGrep & DripDB Explorer (${label} · ${user}@${host}:${port}/${database} · TLS: ${tlsChoice.ssl})`
+      : "Friendly label shown in DripGrep & DripDB Explorer";
   const name = await vscode.window.showInputBox({
     title: "Connection Display Name",
-    prompt: "Friendly label shown in DripGrep & DripDB Explorer",
+    prompt: summaryPrompt,
     value: defaultName,
     ignoreFocusOut: true,
     validateInput: (v) => (v.trim() ? undefined : "Display name is required"),
@@ -246,10 +311,10 @@ async function promptAddConnection(
     id: crypto.randomUUID(),
     name: name.trim(),
     dialect,
-    host: host.trim(),
+    host,
     port,
-    database: database.trim(),
-    user: user.trim(),
+    database,
+    user,
     ssl: tlsChoice.ssl,
     ...(tlsChoice.sslCertFingerprint256
       ? {

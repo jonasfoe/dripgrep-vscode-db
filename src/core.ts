@@ -1,4 +1,8 @@
 export {
+  parseConnectionUri,
+  type ParsedConnectionUri,
+} from "./connectionUri";
+export {
   buildWherePredicate,
   classifyMysqlType,
   classifyPostgresType,

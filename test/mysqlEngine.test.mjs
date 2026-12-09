@@ -396,3 +396,131 @@ test("MariaDB version sniffing and SET STATEMENT max_statement_time timeout pari
     "SET STATEMENT max_statement_time=4.5 FOR SELECT COUNT(*) AS cnt FROM `Customer`"
   );
 });
+
+test("MysqlEngine emits tables first under schema browse, respects maxMatchesPerSource, and emits kind=table on name match", async () => {
+  const engine = new MysqlEngine();
+  const params = {
+    id: "schema-mysql",
+    name: "Schema MySQL",
+    dialect: "mysql",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  engine.catalogs.set(params.id, {
+    database: "prod",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "Alpha",
+        estimatedRows: 10,
+        columns: [
+          { table: "Alpha", column: "id", dataType: "int", columnType: "int", indexed: true, ordinalPosition: 1 },
+          { table: "Alpha", column: "email", dataType: "varchar", columnType: "varchar(255)", indexed: false, ordinalPosition: 2 },
+        ],
+      },
+      {
+        name: "BetaCustomer",
+        estimatedRows: 20,
+        columns: [
+          { table: "BetaCustomer", column: "customer_id", dataType: "int", columnType: "int", indexed: true, ordinalPosition: 1 },
+          { table: "BetaCustomer", column: "notes", dataType: "text", columnType: "text", indexed: false, ordinalPosition: 2 },
+        ],
+      },
+      {
+        name: "Gamma",
+        estimatedRows: 30,
+        columns: [
+          { table: "Gamma", column: "code", dataType: "varchar", columnType: "varchar(32)", indexed: false, ordinalPosition: 1 },
+        ],
+      },
+    ],
+  });
+
+  // 1. Blank schema browse emits all 3 tables first, then fills remaining cap (total 4 matches)
+  const browseEvents = [];
+  await engine.searchConnection(
+    params,
+    {
+      mode: "pattern",
+      pattern: "",
+      matchCase: false,
+      useRegex: false,
+      scope: "schema",
+      columns: [],
+      maxMatchesPerSource: 4,
+      connectionIds: [params.id],
+    },
+    { queryTimeoutMs: 5000, indexedColumnsOnly: false, maxUnindexedTableRows: 500000, maxMatchesPerTable: 100 },
+    (batch) => browseEvents.push(...batch),
+    () => false
+  );
+
+  const browseMatches = browseEvents.filter((e) => e.type === "match");
+  assert.deepEqual(
+    browseMatches.map((m) => [m.kind, m.table, m.kind === "schema" ? m.column : null]),
+    [
+      ["table", "Alpha", null],
+      ["table", "BetaCustomer", null],
+      ["table", "Gamma", null],
+      ["schema", "Alpha", "id"],
+    ]
+  );
+
+  // 2. Pattern search matching table name + column name emits kind=table for table without dumping unrelated `notes`
+  const patEvents = [];
+  await engine.searchConnection(
+    params,
+    {
+      mode: "pattern",
+      pattern: "customer",
+      matchCase: false,
+      useRegex: false,
+      scope: "schema",
+      columns: [],
+      maxMatchesPerSource: 200,
+      connectionIds: [params.id],
+    },
+    { queryTimeoutMs: 5000, indexedColumnsOnly: false, maxUnindexedTableRows: 500000, maxMatchesPerTable: 100 },
+    (batch) => patEvents.push(...batch),
+    () => false
+  );
+  const patMatches = patEvents.filter((e) => e.type === "match");
+  assert.deepEqual(
+    patMatches.map((m) => [m.kind, m.table, m.kind === "schema" ? m.column : m.object_type]),
+    [
+      ["table", "BetaCustomer", "table"],
+      ["schema", "BetaCustomer", "customer_id"],
+    ]
+  );
+
+  // 3. Column filter omits table matches in Pass 1
+  const colEvents = [];
+  await engine.searchConnection(
+    params,
+    {
+      mode: "pattern",
+      pattern: "customer",
+      matchCase: false,
+      useRegex: false,
+      scope: "schema",
+      columns: ["customer_id"],
+      maxMatchesPerSource: 200,
+      connectionIds: [params.id],
+    },
+    { queryTimeoutMs: 5000, indexedColumnsOnly: false, maxUnindexedTableRows: 500000, maxMatchesPerTable: 100 },
+    (batch) => colEvents.push(...batch),
+    () => false
+  );
+  const colMatches = colEvents.filter((e) => e.type === "match");
+  assert.deepEqual(
+    colMatches.map((m) => [m.kind, m.table, m.column]),
+    [["schema", "BetaCustomer", "customer_id"]]
+  );
+});

@@ -175,3 +175,72 @@ test("PostgresEngine skips automatic COUNT(*) on large tables, probes hasMore vi
   assert.equal(page1.totalRowsEstimated, false);
   assert.equal(executedSql.some((s) => s.includes("COUNT(*)")), false);
 });
+
+test("PostgresEngine emits tables first under schema browse and honors maxMatchesPerSource", async () => {
+  const engine = new PostgresEngine();
+  const params = {
+    id: "schema-pg",
+    name: "Schema PG",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  engine.catalogs.set(params.id, {
+    database: "prod",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "users",
+        estimatedRows: 10,
+        columns: [
+          { table: "users", column: "id", dataType: "integer", columnType: "integer", indexed: true, ordinalPosition: 1 },
+          { table: "users", column: "email", dataType: "text", columnType: "text", indexed: false, ordinalPosition: 2 },
+        ],
+      },
+      {
+        name: "analytics.events",
+        estimatedRows: 20,
+        columns: [
+          { table: "analytics.events", column: "event_id", dataType: "bigint", columnType: "bigint", indexed: true, ordinalPosition: 1 },
+        ],
+      },
+    ],
+  });
+
+  const events = [];
+  await engine.searchConnection(
+    params,
+    {
+      mode: "pattern",
+      pattern: "",
+      matchCase: false,
+      useRegex: false,
+      scope: "schema",
+      columns: [],
+      maxMatchesPerSource: 3,
+      connectionIds: [params.id],
+    },
+    { queryTimeoutMs: 5000, indexedColumnsOnly: false, maxUnindexedTableRows: 500000, maxMatchesPerTable: 100 },
+    (batch) => events.push(...batch),
+    () => false
+  );
+
+  const matches = events.filter((e) => e.type === "match");
+  assert.deepEqual(
+    matches.map((m) => [m.kind, m.table, m.kind === "schema" ? m.column : null]),
+    [
+      ["table", "users", null],
+      ["table", "analytics.events", null],
+      ["schema", "users", "id"],
+    ]
+  );
+  const endEv = events.find((e) => e.type === "end");
+  assert.equal(endEv?.stats.schema_matches, 3);
+});

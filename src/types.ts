@@ -70,6 +70,15 @@ export interface BeginEvent {
   displayDetail?: string;
 }
 
+export interface TableMatchEvent {
+  type: "match";
+  path: string;
+  table: string | null;
+  kind: "table";
+  object_type: "table";
+  spans: MatchSpan[];
+}
+
 export interface SchemaMatchEvent {
   type: "match";
   path: string;
@@ -107,6 +116,7 @@ export interface EndEvent {
 
 export type SearchEvent =
   | BeginEvent
+  | TableMatchEvent
   | SchemaMatchEvent
   | ValueMatchEvent
   | WarningEvent

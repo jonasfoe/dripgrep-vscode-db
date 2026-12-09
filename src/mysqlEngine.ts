@@ -2,9 +2,9 @@ import * as mysql from "mysql2/promise";
 import {
   buildWherePredicate,
   classifyMysqlType,
+  collectCatalogPatternMatches,
   columnAllowed,
   escapeRegex,
-  findUtf8Spans,
   formatDripDbUri,
   globToRegExp,
   isBroadWildcardGlob,
@@ -577,70 +577,16 @@ export class MysqlEngine {
         const catalog = await this.loadCatalog(params);
         if (isCancelled()) return;
 
-        const trimmedPattern = query.pattern.trim();
-        const browseAll =
-          query.scope === "schema" &&
-          (trimmedPattern === "" ||
-            (query.useRegex &&
-              (trimmedPattern === "." || trimmedPattern === ".*")));
-
-        const limit = browseAll
-          ? Math.max(query.maxMatchesPerSource, 1000)
-          : Math.max(query.maxMatchesPerSource, 1);
-
-        const batch: SearchEvent[] = [];
-        for (const table of catalog.tables) {
-          if (isCancelled() || schemaMatches >= limit) break;
-          const tableSpans = browseAll
-            ? []
-            : findUtf8Spans(
-                table.name,
-                query.pattern,
-                query.useRegex,
-                query.matchCase
-              );
-
-          for (const col of table.columns) {
-            if (isCancelled() || schemaMatches >= limit) break;
-            if (!columnAllowed(col.column, query.columns)) continue;
-            columnsScanned += 1;
-
-            if (browseAll) {
-              batch.push({
-                type: "match",
-                path: uri,
-                table: table.name,
-                kind: "schema",
-                column: col.column,
-                data_type: col.columnType || col.dataType,
-                spans: [],
-              });
-              schemaMatches += 1;
-              continue;
-            }
-
-            const colSpans = findUtf8Spans(
-              col.column,
-              query.pattern,
-              query.useRegex,
-              query.matchCase
-            );
-            if (colSpans.length > 0 || tableSpans.length > 0) {
-              batch.push({
-                type: "match",
-                path: uri,
-                table: table.name,
-                kind: "schema",
-                column: col.column,
-                data_type: col.columnType || col.dataType,
-                spans: colSpans,
-              });
-              schemaMatches += 1;
-            }
-          }
-        }
-        if (batch.length > 0 && !isCancelled()) {
-          emit(batch);
+        const res = collectCatalogPatternMatches(
+          uri,
+          catalog.tables,
+          query,
+          isCancelled
+        );
+        schemaMatches += res.schemaMatches;
+        columnsScanned += res.columnsScanned;
+        if (res.events.length > 0 && !isCancelled()) {
+          emit(res.events);
         }
       } else {
         // Col : Value mode

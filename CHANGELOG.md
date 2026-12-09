@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Table-first schema search honoring `maxMatchesPerSource`:** Both MySQL and PostgreSQL schema searches now emit matching tables first (`kind: "table"`) followed by matching columns, and honor `maxMatchesPerSource` directly without overriding blank schema browse to a 1,000-match floor.
+
 ## [0.4.1] - 2026-12-07
 
 ### Changed

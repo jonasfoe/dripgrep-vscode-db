@@ -1,4 +1,10 @@
-import type { DbDialect, MatchSpan } from "./types";
+import type {
+  CatalogTable,
+  DataSearchSourceQuery,
+  DbDialect,
+  MatchSpan,
+  SearchEvent,
+} from "./types";
 
 export type ColumnValueKind =
   | "int"
@@ -352,4 +358,108 @@ export function findUtf8Spans(
     if (spans.length >= 64) break;
   }
   return spans;
+}
+
+/**
+ * Two-pass catalog pattern search shared by MySQL and PostgreSQL engines:
+ * emits matching tables first (`kind: "table"`), then matching columns
+ * (`kind: "schema"`), enforcing `query.maxMatchesPerSource` uniformly.
+ */
+export function collectCatalogPatternMatches(
+  uri: string,
+  tables: readonly CatalogTable[],
+  query: DataSearchSourceQuery,
+  isCancelled: () => boolean
+): { events: SearchEvent[]; schemaMatches: number; columnsScanned: number } {
+  const trimmedPattern = query.pattern.trim();
+  const browseAll =
+    query.scope === "schema" &&
+    (trimmedPattern === "" ||
+      (query.useRegex &&
+        (trimmedPattern === "." || trimmedPattern === ".*")));
+
+  const limit = Math.max(query.maxMatchesPerSource, 1);
+  const events: SearchEvent[] = [];
+  let schemaMatches = 0;
+  let columnsScanned = 0;
+
+  if (query.columns.length === 0) {
+    for (const table of tables) {
+      if (isCancelled() || schemaMatches >= limit) break;
+      if (browseAll) {
+        events.push({
+          type: "match",
+          path: uri,
+          table: table.name,
+          kind: "table",
+          object_type: "table",
+          spans: [],
+        });
+        schemaMatches += 1;
+        continue;
+      }
+
+      const tableSpans = findUtf8Spans(
+        table.name,
+        query.pattern,
+        query.useRegex,
+        query.matchCase
+      );
+      if (tableSpans.length > 0) {
+        events.push({
+          type: "match",
+          path: uri,
+          table: table.name,
+          kind: "table",
+          object_type: "table",
+          spans: tableSpans,
+        });
+        schemaMatches += 1;
+      }
+    }
+  }
+
+  for (const table of tables) {
+    if (isCancelled() || schemaMatches >= limit) break;
+    for (const col of table.columns) {
+      if (isCancelled() || schemaMatches >= limit) break;
+      if (!columnAllowed(col.column, query.columns)) continue;
+      columnsScanned += 1;
+
+      if (browseAll) {
+        events.push({
+          type: "match",
+          path: uri,
+          table: table.name,
+          kind: "schema",
+          column: col.column,
+          data_type: col.columnType || col.dataType,
+          spans: [],
+        });
+        schemaMatches += 1;
+        continue;
+      }
+
+      const colSpans = findUtf8Spans(
+        col.column,
+        query.pattern,
+        query.useRegex,
+        query.matchCase
+      );
+      if (colSpans.length > 0) {
+        events.push({
+          type: "match",
+          path: uri,
+          table: table.name,
+          kind: "schema",
+          column: col.column,
+          data_type: col.columnType || col.dataType,
+          spans: colSpans,
+        });
+        schemaMatches += 1;
+      }
+    }
+  }
+
+  return { events, schemaMatches, columnsScanned };
 }

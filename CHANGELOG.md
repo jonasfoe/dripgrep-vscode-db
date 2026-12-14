@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
 ### Added
 - **VS Code Agents window support:** Declared Agents window compatibility and synced saved connection metadata via application-scoped `SecretStorage` so connections appear live across editor windows and the Agents window without manual overrides.
 

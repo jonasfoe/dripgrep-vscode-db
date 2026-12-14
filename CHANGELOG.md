@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **VS Code Agents window support:** Declared Agents window compatibility so DripDB connections remain available to DripDB MCP and DripView inside the Agents window without manual extension overrides.
+- **VS Code Agents window support:** Declared Agents window compatibility and synced saved connection metadata via application-scoped `SecretStorage` so connections appear live across editor windows and the Agents window without manual overrides.
 
 ## [0.5.0] - 2026-12-09
 

@@ -185,7 +185,7 @@
     "build": "node esbuild.config.js",
     "watch": "node esbuild.config.js --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/connectionUri.test.mjs test/dripViewDeepLink.test.mjs test/mysqlEngine.test.mjs test/packaging.test.mjs test/postgresEngine.test.mjs test/tls.test.mjs",
+    "test": "node --test test/connectionStore.test.mjs test/connectionUri.test.mjs test/dripViewDeepLink.test.mjs test/mysqlEngine.test.mjs test/packaging.test.mjs test/postgresEngine.test.mjs test/tls.test.mjs",
     "test:integration": "node test/run-integration.mjs all",
     "test:integration:mysql": "node test/run-integration.mjs mysql",
     "test:integration:mariadb": "node test/run-integration.mjs mariadb",

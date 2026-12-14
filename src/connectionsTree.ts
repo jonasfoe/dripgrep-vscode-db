@@ -114,6 +114,7 @@ export class ConnectionsTreeProvider
 
   public async getChildren(element?: DbTreeNode): Promise<DbTreeNode[]> {
     if (!element) {
+      await this.store.ready();
       return this.store.list().map((conn) => ({ kind: "connection", conn }));
     }
 

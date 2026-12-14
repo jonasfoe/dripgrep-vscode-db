@@ -380,6 +380,14 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     mysqlEngine,
     postgresEngine
   );
+  void store
+    .ready()
+    .then((loaded) => {
+      if (loaded.length > 0) {
+        treeProvider.refresh();
+      }
+    })
+    .catch(() => {});
 
   const treeView = vscode.window.createTreeView("dripgrepDb.connectionsView", {
     treeDataProvider: treeProvider,
@@ -394,6 +402,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const manageCmd = vscode.commands.registerCommand(
     "dripgrepDb.manageConnections",
     async () => {
+      await store.ready();
       const conns = store.list();
       const items: Array<
         vscode.QuickPickItem & { action: "add" | "conn"; conn?: ConnectionMetadata }
@@ -596,6 +605,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async listConnections(): Promise<DataSearchSourceConnection[]> {
+      await store.ready();
       return store.list().map((c) => ({
         id: c.id,
         uri: formatDripDbUri(c.dialect, c.id),
@@ -611,6 +621,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       emit: (events: SearchEvent[]) => void,
       token
     ): Promise<void> {
+      await store.ready();
       const opts = getEngineOptions();
       const targetIds = new Set(query.connectionIds);
       const conns = store.list().filter((c) => targetIds.has(c.id));

@@ -3,6 +3,15 @@ export {
   type ParsedConnectionUri,
 } from "./connectionUri";
 export {
+  CONNECTIONS_KEY,
+  ConnectionStore,
+  SHARED_CONNECTIONS_SECRET_KEY,
+  type ConnectionStoreContext,
+  type DisposableLike,
+  type MementoLike,
+  type SecretStorageLike,
+} from "./connectionStore";
+export {
   buildWherePredicate,
   classifyMysqlType,
   classifyPostgresType,

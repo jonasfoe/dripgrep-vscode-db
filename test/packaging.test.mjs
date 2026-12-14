@@ -48,4 +48,9 @@ test("required runtime assets exist and repo-only assets are excluded by .vscode
     true,
     ".vscodeignore should exclude **/*.mp4 from VSIX builds"
   );
+
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(rootDir, "package.json"), "utf8")
+  );
+  assert.equal(pkg.capabilities?.agentsWindow?.supported, true);
 });

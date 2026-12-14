@@ -41,6 +41,11 @@
   "extensionKind": [
     "workspace"
   ],
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
+  },
   "dataSearchSource": {
     "version": 1,
     "label": "Databases (MySQL / Postgres)",

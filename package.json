@@ -194,14 +194,14 @@
     "vscode:prepublish": "node esbuild.config.js --production"
   },
   "dependencies": {
-    "mysql2": "^3.25.0",
+    "mysql2": "^3.27.0",
     "pg": "^8.13.1"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^22.20.8",
     "@types/pg": "^8.11.10",
     "@types/vscode": "^1.100.0",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

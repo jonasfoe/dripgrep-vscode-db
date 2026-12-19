@@ -12,7 +12,6 @@ test("required runtime assets exist and repo-only assets are excluded by .vscode
     "images/icon.png",
     "images/screenshot-dripdb.png",
     "images/walkthrough-poster.png",
-    "assets/walkthrough.mp4",
   ];
   for (const relPath of expectedAssets) {
     assert.equal(

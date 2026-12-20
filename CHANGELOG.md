@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Changed
+- **Marketplace listing & dependency refresh:** Refreshed the DripDB hero screenshot, replaced legacy `@dripview` README references with `/dripview`, and updated `mysql2` and TypeScript dependencies.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

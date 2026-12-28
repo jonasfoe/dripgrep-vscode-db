@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-29
+
 ### Security
 - **Layered read-only SQL & wire-protocol enforcement:** Made `isReadOnlySql` dialect-aware (PostgreSQL `#` operator, nested block comments, `E'...'`, Unicode `$tag$`, `COPY`; MySQL `--` whitespace rule, `\'` escapes, and `/*! ... */` / MariaDB `/*M! ... */` rejection), enabled PostgreSQL `default_transaction_read_only=on` and Extended Query Protocol (`values: []`) in `runReadOnlyQuery`, and set MySQL `multipleStatements: false` with `SET SESSION transaction_read_only = 1`.
 - **Application-scoped settings & TLS hardening:** Scoped all `dripgrepDb.*` settings (including `trustedCredentialExtensions` and query safety limits) to `application` settings (reading `globalValue` only so workspace overrides are ignored), made TLS builders fail closed on unknown modes, and validated `port` and `ssl` in stored connection metadata.

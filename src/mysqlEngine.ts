@@ -16,6 +16,7 @@ import type {
   CatalogInfo,
   CatalogTable,
   DataSearchSourceQuery,
+  DbDialect,
   MysqlConnectionParams,
   RemoteColumnInfo,
   RemoteQueryResult,
@@ -181,6 +182,15 @@ const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
   "RESET",
   "LOAD",
   "INTO",
+  "OUTFILE",
+  "DUMPFILE",
+  "KILL",
+  "FLUSH",
+  "SHUTDOWN",
+  "UNLOCK",
+  "PREPARE",
+  "EXECUTE",
+  "DEALLOCATE",
 ]);
 
 type SqlToken =
@@ -191,8 +201,14 @@ type SqlToken =
 /**
  * Validate that a SQL string is a single strictly read-only statement (no
  * `;`-separated multi-statement batches, writes, DDL, or transaction escapes).
+ *
+ * Defense-in-depth layer alongside wire-protocol single-statement enforcement
+ * and server-side read-only transactions.
  */
-export function isReadOnlySql(sql: string): boolean {
+export function isReadOnlySql(
+  sql: string,
+  dialect: DbDialect = "mysql"
+): boolean {
   if (typeof sql !== "string" || sql.trim().length === 0) {
     return false;
   }
@@ -209,34 +225,124 @@ export function isReadOnlySql(sql: string): boolean {
       continue;
     }
 
-    if ((ch === "-" && sql[i + 1] === "-") || ch === "#") {
-      i += ch === "#" ? 1 : 2;
-      while (i < len && sql[i] !== "\n") {
+    // Line comments:
+    // - PostgreSQL: '--' always starts a comment.
+    // - MySQL/MariaDB: '--' starts a comment only when followed by whitespace/control/EOF
+    //   ('--1' is two unary minuses, NOT a comment!), and '#' always starts a comment.
+    const isDashComment =
+      ch === "-" &&
+      sql[i + 1] === "-" &&
+      (dialect === "postgres" ||
+        i + 2 >= len ||
+        /[\s\x00-\x1f]/.test(sql[i + 2]));
+    const isHashComment = dialect === "mysql" && ch === "#";
+    if (isDashComment || isHashComment) {
+      i += isHashComment ? 1 : 2;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
         i++;
       }
       continue;
     }
 
+    // Block comments: /* ... */
     if (ch === "/" && sql[i + 1] === "*") {
+      // Reject MySQL (/*! ... */) and MariaDB (/*M! ... */ / /*m! ... */) executable comments outright.
+      if (
+        dialect === "mysql" &&
+        (sql[i + 2] === "!" ||
+          ((sql[i + 2] === "M" || sql[i + 2] === "m") && sql[i + 3] === "!"))
+      ) {
+        return false;
+      }
+      if (dialect === "postgres") {
+        // PostgreSQL supports nested /* /* */ */ block comments.
+        i += 2;
+        let depth = 1;
+        while (i < len && depth > 0) {
+          if (sql[i] === "/" && sql[i + 1] === "*") {
+            depth++;
+            i += 2;
+          } else if (sql[i] === "*" && sql[i + 1] === "/") {
+            depth--;
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+        if (depth !== 0) return false;
+      } else {
+        i += 2;
+        let closed = false;
+        while (i < len) {
+          if (sql[i] === "*" && sql[i + 1] === "/") {
+            i += 2;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) return false;
+      }
+      continue;
+    }
+
+    // PostgreSQL escape string literals: E'...' / e'...'
+    if (
+      dialect === "postgres" &&
+      (ch === "E" || ch === "e") &&
+      sql[i + 1] === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))
+    ) {
       i += 2;
       let closed = false;
       while (i < len) {
-        if (sql[i] === "*" && sql[i + 1] === "/") {
+        if (sql[i] === "\\" && i + 1 < len) {
           i += 2;
-          closed = true;
-          break;
+          continue;
         }
-        i++;
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          i++;
+        }
       }
       if (!closed) return false;
+      tokens.push({ kind: "other" });
       continue;
     }
 
-    if (ch === "'" || ch === '"' || ch === "`") {
+    // PostgreSQL dollar-quoted strings: $tag$...$tag$ (supports Unicode identifier tags per scan.l)
+    if (dialect === "postgres" && ch === "$") {
+      const tagMatch = /^\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/.exec(
+        sql.slice(i)
+      );
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        if (endIdx < 0) return false;
+        i = endIdx + tag.length;
+        tokens.push({ kind: "other" });
+        continue;
+      }
+    }
+
+    // Quoted strings / identifiers: '...', "...", `...`
+    if (ch === "'" || ch === '"' || (dialect === "mysql" && ch === "`")) {
       const quote = ch;
+      const allowBackslash = dialect === "mysql" && quote !== "`";
       i++;
       let closed = false;
       while (i < len) {
+        if (allowBackslash && sql[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
         if (sql[i] === quote) {
           if (sql[i + 1] === quote) {
             i += 2;
@@ -387,6 +493,7 @@ export class MysqlEngine {
       connectTimeout: 5000,
       waitForConnections: true,
       connectionLimit: 4,
+      multipleStatements: false,
       dateStrings: true,
       supportBigNumbers: true,
     } as mysql.PoolOptions);
@@ -1007,7 +1114,7 @@ export class MysqlEngine {
     sql: string,
     timeoutMs = 5000
   ): Promise<RemoteQueryResult> {
-    if (!isReadOnlySql(sql)) {
+    if (!isReadOnlySql(sql, "mysql")) {
       throw new Error(
         "DripDB native fallback only permits read-only queries (SELECT, WITH, SHOW, DESCRIBE, EXPLAIN)."
       );
@@ -1046,6 +1153,12 @@ export class MysqlEngine {
         // Ignore if server version lacks the timeout variable; client timeout still applies.
       }
 
+      try {
+        await conn.query("SET SESSION transaction_read_only = 1");
+      } catch {
+        // Ignore on legacy servers lacking transaction_read_only; START TRANSACTION READ ONLY still runs.
+      }
+
       await conn.query("START TRANSACTION READ ONLY");
       const [rows, fields] = await conn.query<mysql.RowDataPacket[]>({
         sql,
@@ -1065,11 +1178,28 @@ export class MysqlEngine {
         timeMs,
       };
     } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-      if (appliedSessionVar) {
-        await conn.query(`SET SESSION ${appliedSessionVar} = 0`).catch(() => {});
+      let dirty = false;
+      try {
+        await conn.query("ROLLBACK");
+      } catch {
+        dirty = true;
       }
-      conn.release();
+      if (!dirty && appliedSessionVar) {
+        try {
+          await conn.query(`SET SESSION ${appliedSessionVar} = 0`);
+        } catch {
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        try {
+          (conn as unknown as { destroy?: () => void }).destroy?.();
+        } catch {
+          conn.release();
+        }
+      } else {
+        conn.release();
+      }
     }
   }
 }

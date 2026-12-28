@@ -109,6 +109,33 @@ test("quoteMysqlIdent, findUtf8Spans, and isReadOnlySql", () => {
   assert.equal(isReadOnlySql("SELECT * INTO OUTFILE '/tmp/x' FROM Customer"), false);
   assert.equal(isReadOnlySql("EXPLAIN ANALYZE DELETE FROM Customer"), false);
   assert.equal(isReadOnlySql("WITH d AS (DELETE FROM Customer RETURNING *) SELECT * FROM d"), false);
+  // MySQL-specific escaping and executable comments
+  assert.equal(isReadOnlySql("SELECT 'O\\'Brien'", "mysql"), true);
+  assert.equal(isReadOnlySql("SELECT '\\'' INTO OUTFILE '/tmp/pwn' -- '", "mysql"), false);
+  assert.equal(isReadOnlySql("SELECT * /*! INTO OUTFILE '/tmp/pwn' */ FROM Customer", "mysql"), false);
+  assert.equal(isReadOnlySql("SELECT 1 /*M! INTO OUTFILE '/tmp/demo.csv' */", "mysql"), false);
+  assert.equal(isReadOnlySql("/*M!100001 DROP */ TABLE demo", "mysql"), false);
+  assert.equal(isReadOnlySql("SELECT 1+--1 INTO OUTFILE '/tmp/demo.csv'", "mysql"), false);
+  assert.equal(isReadOnlySql("SELECT 1+--1; DROP TABLE demo", "mysql"), false);
+  assert.equal(isReadOnlySql("SELECT 1 # comment", "mysql"), true);
+  assert.equal(isReadOnlySql("SELECT 1; KILL 42", "mysql"), false);
+  // PostgreSQL dialect: '#', nested block comments, E'...', Unicode dollar-quoting, COPY
+  assert.equal(isReadOnlySql("SELECT 1 # 2", "postgres"), true);
+  assert.equal(isReadOnlySql("SELECT 1 # 2; COMMIT; DROP TABLE users", "postgres"), false);
+  assert.equal(isReadOnlySql("SELECT $$'$$; COMMIT; DROP TABLE users; -- '", "postgres"), false);
+  assert.equal(isReadOnlySql("SELECT $ü$' $ü$; COMMIT; DROP TABLE demo; -- '", "postgres"), false);
+  assert.equal(isReadOnlySql("SELECT $ü$a;b$ü$", "postgres"), true);
+  assert.equal(isReadOnlySql("SELECT 1 /* /* */ ' */ ; COMMIT; DROP TABLE users; -- '", "postgres"), false);
+  assert.equal(isReadOnlySql("SELECT E'\\''; COMMIT; DROP TABLE users; -- '", "postgres"), false);
+  assert.equal(isReadOnlySql("COPY (SELECT 1) TO PROGRAM 'id'", "postgres"), false);
+  assert.equal(isReadOnlySql("SELECT '\\'; COMMIT; DROP TABLE users; -- '", "postgres"), false);
+  // Linear glob matching handles newlines and repeated wildcards without ReDoS
+  assert.equal(matchesWhereCaseSensitive("123 Main St\nBerlin", "123*Berlin"), true);
+  const start = Date.now();
+  assert.equal(matchesWhereCaseSensitive("a".repeat(30), "**********b"), false);
+  assert.ok(Date.now() - start < 200, "matchesWhereCaseSensitive must avoid ReDoS");
+  assert.equal(globToRegExp("**********b", true).test("a".repeat(30)), false);
+  assert.equal(globToRegExp("123*Berlin", true).test("123 Main St\nBerlin"), true);
 });
 
 test("deliverCredentialsToRecipient restricts push handoff to trusted extensions", async () => {

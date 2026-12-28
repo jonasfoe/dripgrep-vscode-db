@@ -61,17 +61,62 @@ export function escapeRegex(text: string): string {
 
 export function globToRegExp(glob: string, caseSensitive: boolean): RegExp {
   let regex = "^";
+  let prevStar = false;
   for (const ch of glob) {
     if (ch === "*") {
-      regex += ".*";
+      if (!prevStar) {
+        regex += ".*";
+        prevStar = true;
+      }
     } else if (ch === "?") {
       regex += ".";
+      prevStar = false;
     } else {
       regex += escapeRegex(ch);
+      prevStar = false;
     }
   }
   regex += "$";
-  return new RegExp(regex, caseSensitive ? "" : "i");
+  return new RegExp(regex, caseSensitive ? "s" : "is");
+}
+
+/**
+ * Linear-time wildcard matcher (`*` matches 0+ chars including newlines,
+ * `?` matches any single char including newlines) with no regex backtracking.
+ */
+export function matchesGlob(
+  text: string,
+  pattern: string,
+  caseSensitive: boolean
+): boolean {
+  const s = caseSensitive ? text : text.toLowerCase();
+  const p = caseSensitive ? pattern : pattern.toLowerCase();
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === "?" || p[pi] === s[si])) {
+      si++;
+      pi++;
+    } else if (pi < p.length && p[pi] === "*") {
+      starIdx = pi;
+      matchIdx = si;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < p.length && p[pi] === "*") {
+    pi++;
+  }
+  return pi === p.length;
 }
 
 /**
@@ -321,7 +366,7 @@ export function matchesWhereCaseSensitive(
   rawQuery: string
 ): boolean {
   if (rawQuery.includes("*") || rawQuery.includes("?")) {
-    return globToRegExp(rawQuery, true).test(cellValue);
+    return matchesGlob(cellValue, rawQuery, true);
   }
   return cellValue === rawQuery;
 }

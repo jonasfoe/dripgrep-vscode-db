@@ -37,8 +37,11 @@ function parseSslParamValue(raw: string): SslMode {
       return "skip-verify";
     case "require":
     case "required":
+    case "preferred":
     case "verify-ca":
+    case "verify_ca":
     case "verify-full":
+    case "verify_identity":
     case "prefer":
     case "allow":
     case "true":
@@ -89,11 +92,12 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
   const rawAuthority = authorityEnd >= 0 ? rest.slice(0, authorityEnd) : rest;
   const atIdx = rawAuthority.lastIndexOf("@");
   const rawUserinfo = atIdx >= 0 ? rawAuthority.slice(0, atIdx) : "";
-  const rawHostPort = atIdx >= 0 ? rawAuthority.slice(atIdx + 1) : rawAuthority;
 
   let url: URL;
   try {
-    url = new URL(`http://${rest}`);
+    // Parse directly without rewriting to http:// so Node treats mysql/mariadb/postgres
+    // as non-special schemes (preserving '\' in userinfo and explicit :80/:080 ports).
+    url = new URL(trimmed);
   } catch {
     throw new Error("Invalid connection URI syntax.");
   }
@@ -116,9 +120,6 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
       throw new Error("Connection URI contains an invalid port (expected 1-65535).");
     }
     port = parsedPort;
-  } else if (/:80$/.test(rawHostPort)) {
-    // WHATWG URL strips explicit :80 from http:// URLs; preserve it if explicitly supplied.
-    port = 80;
   }
 
   const user =

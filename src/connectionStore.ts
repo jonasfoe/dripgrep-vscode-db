@@ -25,6 +25,8 @@ export interface ConnectionStoreContext {
   secrets: SecretStorageLike;
 }
 
+const VALID_SSL_MODES = new Set(["require", "pin-cert", "disable", "skip-verify"]);
+
 function isValidConnectionMetadata(value: unknown): value is ConnectionMetadata {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return false;
@@ -36,9 +38,15 @@ function isValidConnectionMetadata(value: unknown): value is ConnectionMetadata 
     typeof obj.name === "string" &&
     obj.name.trim().length > 0 &&
     typeof obj.host === "string" &&
+    typeof obj.port === "number" &&
+    Number.isInteger(obj.port) &&
+    obj.port >= 1 &&
+    obj.port <= 65535 &&
     typeof obj.database === "string" &&
     typeof obj.user === "string" &&
-    (obj.dialect === "mysql" || obj.dialect === "postgres")
+    (obj.dialect === "mysql" || obj.dialect === "postgres") &&
+    typeof obj.ssl === "string" &&
+    VALID_SSL_MODES.has(obj.ssl)
   );
 }
 

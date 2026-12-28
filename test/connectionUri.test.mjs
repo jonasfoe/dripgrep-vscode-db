@@ -129,6 +129,39 @@ test("parseConnectionUri supports IPv6 hosts and TLS query parameters", () => {
     parseConnectionUri("mysql://u:p@h/db?tls=false").ssl,
     "disable"
   );
+  assert.equal(
+    parseConnectionUri("mysql://u:p@h/db?ssl-mode=PREFERRED").ssl,
+    "require"
+  );
+  assert.equal(
+    parseConnectionUri("mysql://u:p@h/db?ssl-mode=VERIFY_CA").ssl,
+    "require"
+  );
+  assert.equal(
+    parseConnectionUri("mysql://u:p@h/db?ssl-mode=VERIFY_IDENTITY").ssl,
+    "require"
+  );
+});
+
+test("parseConnectionUri preserves backslashes in userinfo without leaking password into database", () => {
+  const domainConn = parseConnectionUri("mysql://CORP\\alice:secret@db.internal");
+  assert.deepEqual(domainConn, {
+    dialect: "mysql",
+    host: "db.internal",
+    port: 3306,
+    user: "CORP\\alice",
+    password: "secret",
+  });
+
+  const pwBackslash = parseConnectionUri("mysql://alice:p\\ss@db.internal:080/mydb");
+  assert.deepEqual(pwBackslash, {
+    dialect: "mysql",
+    host: "db.internal",
+    port: 80,
+    database: "mydb",
+    user: "alice",
+    password: "p\\ss",
+  });
 });
 
 test("parseConnectionUri rejects malformed URIs without leaking credentials", () => {

@@ -574,3 +574,14 @@ test("probeServerCertificate and pre-auth certificate pinning work for PostgreSQ
     await mySrv.close();
   }
 });
+
+test("TLS builders fail closed on unrecognized ssl modes", () => {
+  assert.throws(
+    () => buildMysqlTlsOptions("unknown"),
+    /Unsupported TLS mode/i
+  );
+  assert.throws(
+    () => buildPostgresTlsConfig(undefined),
+    /Unsupported TLS mode/i
+  );
+});

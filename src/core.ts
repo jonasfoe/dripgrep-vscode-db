@@ -22,6 +22,7 @@ export {
   globToRegExp,
   globToSqlLike,
   isBroadWildcardGlob,
+  matchesGlob,
   matchesWhereCaseSensitive,
   parseDripDbUri,
   quoteMysqlIdent,

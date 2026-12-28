@@ -25,11 +25,13 @@ import type {
 
 function getEngineOptions(): SearchEngineOptions {
   const cfg = vscode.workspace.getConfiguration("dripgrepDb");
+  const globalOrDefault = <T>(key: string, fallback: T): T =>
+    cfg.inspect<T>(key)?.globalValue ?? fallback;
   return {
-    queryTimeoutMs: cfg.get<number>("queryTimeoutMs", 5000),
-    indexedColumnsOnly: cfg.get<boolean>("indexedColumnsOnly", false),
-    maxUnindexedTableRows: cfg.get<number>("maxUnindexedTableRows", 500000),
-    maxMatchesPerTable: cfg.get<number>("maxMatchesPerTable", 100),
+    queryTimeoutMs: globalOrDefault<number>("queryTimeoutMs", 5000),
+    indexedColumnsOnly: globalOrDefault<boolean>("indexedColumnsOnly", false),
+    maxUnindexedTableRows: globalOrDefault<number>("maxUnindexedTableRows", 500000),
+    maxMatchesPerTable: globalOrDefault<number>("maxMatchesPerTable", 100),
   };
 }
 
@@ -649,11 +651,11 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     ): Promise<boolean> {
       const parsed = parseDripDbUri(uri);
       if (!parsed) return false;
-      const trusted = vscode.workspace
+      const inspected = vscode.workspace
         .getConfiguration("dripgrepDb")
-        .get<string[]>("trustedCredentialExtensions", [
-          ...DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
-        ]);
+        .inspect<string[]>("trustedCredentialExtensions");
+      const trusted =
+        inspected?.globalValue ?? [...DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS];
       return deliverCredentialsToRecipient({
         requestId,
         recipientId: recipientExtensionId,

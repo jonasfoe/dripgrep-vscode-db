@@ -146,29 +146,34 @@
       "properties": {
         "dripgrepDb.queryTimeoutMs": {
           "type": "number",
+          "scope": "application",
           "default": 5000,
           "minimum": 500,
           "description": "Statement execution timeout in milliseconds for live database queries (MySQL MAX_EXECUTION_TIME / PostgreSQL statement_timeout)."
         },
         "dripgrepDb.indexedColumnsOnly": {
           "type": "boolean",
+          "scope": "application",
           "default": false,
           "description": "When true, Col : Value searches skip columns that do not lead a database index."
         },
         "dripgrepDb.maxUnindexedTableRows": {
           "type": "number",
+          "scope": "application",
           "default": 500000,
           "minimum": 0,
           "description": "Skip unindexed columns on tables whose estimated row count exceeds this threshold (0 disables the limit)."
         },
         "dripgrepDb.maxMatchesPerTable": {
           "type": "number",
+          "scope": "application",
           "default": 100,
           "minimum": 1,
           "description": "Maximum matched rows returned per table/column query in Col : Value mode."
         },
         "dripgrepDb.trustedCredentialExtensions": {
           "type": "array",
+          "scope": "application",
           "items": {
             "type": "string"
           },

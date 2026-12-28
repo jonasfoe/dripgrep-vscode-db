@@ -244,3 +244,54 @@ test("PostgresEngine emits tables first under schema browse and honors maxMatche
   const endEv = events.find((e) => e.type === "end");
   assert.equal(endEv?.stats.schema_matches, 3);
 });
+
+test("PostgresEngine.runReadOnlyQuery uses Extended Query Protocol and discards dirty clients on rollback failure", async () => {
+  const engine = new PostgresEngine();
+  const params = {
+    id: "ro-pg",
+    name: "RO PG",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  let queryArg = null;
+  let releaseArg = "not-called";
+  const fakeClient = {
+    async query(arg) {
+      const sql = typeof arg === "string" ? arg : arg.text;
+      if (sql === "ROLLBACK") {
+        throw new Error("connection lost");
+      }
+      if (typeof arg === "object") {
+        queryArg = arg;
+        return { rows: [[1]], fields: [{ name: "n", dataTypeID: 23 }] };
+      }
+      return { rows: [], fields: [] };
+    },
+    release(err) {
+      releaseArg = err;
+    },
+  };
+  engine.getPool = () => ({ async connect() { return fakeClient; } });
+
+  const res = await engine.runReadOnlyQuery(params, "SELECT 1 # 2 AS n");
+  assert.deepEqual(res.rows, [[1]]);
+  assert.deepEqual(queryArg?.values, [], "runReadOnlyQuery must pass values: [] for Extended Query Protocol");
+  assert.ok(releaseArg instanceof Error, "dirty client must be discarded with Error when ROLLBACK fails");
+
+  await assert.rejects(
+    () => engine.runReadOnlyQuery(params, "SELECT 1 # 2; COMMIT; DROP TABLE users"),
+    /read-only queries/i
+  );
+  await assert.rejects(
+    () => engine.runReadOnlyQuery(params, "COPY (SELECT 1) TO PROGRAM 'id'"),
+    /read-only queries/i
+  );
+});

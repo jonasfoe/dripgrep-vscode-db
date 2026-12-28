@@ -235,7 +235,11 @@ export class PostgresEngine {
       ...pgTls,
       connectionTimeoutMillis: 5000,
       max: 4,
+      options: "-c default_transaction_read_only=on",
       types: CUSTOM_PG_TYPES,
+    });
+    pool.on("error", () => {
+      // Prevent unhandled 'error' events on idle client disconnects from crashing the extension host.
     });
     this.pools.set(params.id, { signature: sig, pool });
     return pool;
@@ -626,8 +630,13 @@ export class PostgresEngine {
                   ]);
                 }
               } finally {
-                await client.query("ROLLBACK").catch(() => {});
-                client.release();
+                let rollbackErr: Error | undefined;
+                try {
+                  await client.query("ROLLBACK");
+                } catch (e) {
+                  rollbackErr = e instanceof Error ? e : new Error(String(e));
+                }
+                client.release(rollbackErr);
               }
             }
           };
@@ -823,8 +832,13 @@ export class PostgresEngine {
         timeMs,
       };
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      let rollbackErr: Error | undefined;
+      try {
+        await client.query("ROLLBACK");
+      } catch (e) {
+        rollbackErr = e instanceof Error ? e : new Error(String(e));
+      }
+      client.release(rollbackErr);
     }
   }
 
@@ -856,8 +870,13 @@ export class PostgresEngine {
       tableInfo.exactRowCount = count;
       return count;
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      let rollbackErr: Error | undefined;
+      try {
+        await client.query("ROLLBACK");
+      } catch (e) {
+        rollbackErr = e instanceof Error ? e : new Error(String(e));
+      }
+      client.release(rollbackErr);
     }
   }
 
@@ -900,8 +919,13 @@ export class PostgresEngine {
         timeMs,
       };
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      let rollbackErr: Error | undefined;
+      try {
+        await client.query("ROLLBACK");
+      } catch (e) {
+        rollbackErr = e instanceof Error ? e : new Error(String(e));
+      }
+      client.release(rollbackErr);
     }
   }
 
@@ -910,7 +934,7 @@ export class PostgresEngine {
     sql: string,
     timeoutMs = 5000
   ): Promise<RemoteQueryResult> {
-    if (!isReadOnlySql(sql)) {
+    if (!isReadOnlySql(sql, "postgres")) {
       throw new Error(
         "DripDB native fallback only permits read-only queries (SELECT, WITH, SHOW, EXPLAIN, VALUES)."
       );
@@ -925,8 +949,10 @@ export class PostgresEngine {
       await client.query("BEGIN TRANSACTION READ ONLY");
       await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
 
+      // Passing values: [] forces PostgreSQL's Extended Query Protocol, rejecting multi-statement strings at the wire level.
       const res = await client.query<unknown[]>({
         text: sql,
+        values: [],
         rowMode: "array",
       });
       const timeMs = Math.round(performance.now() - start);
@@ -941,8 +967,13 @@ export class PostgresEngine {
         timeMs,
       };
     } finally {
-      await client.query("ROLLBACK").catch(() => {});
-      client.release();
+      let rollbackErr: Error | undefined;
+      try {
+        await client.query("ROLLBACK");
+      } catch (e) {
+        rollbackErr = e instanceof Error ? e : new Error(String(e));
+      }
+      client.release(rollbackErr);
     }
   }
 }

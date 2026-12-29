@@ -24,6 +24,7 @@ import type {
   RemoteWhereFilter,
   SearchEvent,
 } from "./types";
+import { tokenizeSql, type SqlToken } from "./sqlTokenizer";
 import { buildMysqlTlsOptions } from "./tls";
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
@@ -193,11 +194,6 @@ const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
   "DEALLOCATE",
 ]);
 
-type SqlToken =
-  | { kind: "word"; value: string }
-  | { kind: "punct"; value: ";" | "(" | ")" | "." }
-  | { kind: "other" };
-
 /**
  * Validate that a SQL string is a single strictly read-only statement (no
  * `;`-separated multi-statement batches, writes, DDL, or transaction escapes).
@@ -213,192 +209,35 @@ export function isReadOnlySql(
     return false;
   }
 
-  const tokens: SqlToken[] = [];
-  const len = sql.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = sql[i];
-
-    if (/\s/.test(ch)) {
-      i++;
-      continue;
-    }
-
-    // Line comments:
-    // - PostgreSQL: '--' always starts a comment.
-    // - MySQL/MariaDB: '--' starts a comment only when followed by whitespace/control/EOF
-    //   ('--1' is two unary minuses, NOT a comment!), and '#' always starts a comment.
-    const isDashComment =
-      ch === "-" &&
-      sql[i + 1] === "-" &&
-      (dialect === "postgres" ||
-        i + 2 >= len ||
-        /[\s\x00-\x1f]/.test(sql[i + 2]));
-    const isHashComment = dialect === "mysql" && ch === "#";
-    if (isDashComment || isHashComment) {
-      i += isHashComment ? 1 : 2;
-      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
-        i++;
-      }
-      continue;
-    }
-
-    // Block comments: /* ... */
-    if (ch === "/" && sql[i + 1] === "*") {
-      // Reject MySQL (/*! ... */) and MariaDB (/*M! ... */ / /*m! ... */) executable comments outright.
-      if (
-        dialect === "mysql" &&
-        (sql[i + 2] === "!" ||
-          ((sql[i + 2] === "M" || sql[i + 2] === "m") && sql[i + 3] === "!"))
-      ) {
-        return false;
-      }
-      if (dialect === "postgres") {
-        // PostgreSQL supports nested /* /* */ */ block comments.
-        i += 2;
-        let depth = 1;
-        while (i < len && depth > 0) {
-          if (sql[i] === "/" && sql[i + 1] === "*") {
-            depth++;
-            i += 2;
-          } else if (sql[i] === "*" && sql[i + 1] === "/") {
-            depth--;
-            i += 2;
-          } else {
-            i++;
-          }
-        }
-        if (depth !== 0) return false;
-      } else {
-        i += 2;
-        let closed = false;
-        while (i < len) {
-          if (sql[i] === "*" && sql[i + 1] === "/") {
-            i += 2;
-            closed = true;
-            break;
-          }
-          i++;
-        }
-        if (!closed) return false;
-      }
-      continue;
-    }
-
-    // PostgreSQL escape string literals: E'...' / e'...'
-    if (
-      dialect === "postgres" &&
-      (ch === "E" || ch === "e") &&
-      sql[i + 1] === "'" &&
-      (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))
-    ) {
-      i += 2;
-      let closed = false;
-      while (i < len) {
-        if (sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-          } else {
-            i++;
-            closed = true;
-            break;
-          }
-        } else {
-          i++;
-        }
-      }
-      if (!closed) return false;
-      tokens.push({ kind: "other" });
-      continue;
-    }
-
-    // PostgreSQL dollar-quoted strings: $tag$...$tag$ (supports Unicode identifier tags per scan.l)
-    if (dialect === "postgres" && ch === "$") {
-      const tagMatch = /^\$(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*)?\$/.exec(
-        sql.slice(i)
-      );
-      if (tagMatch) {
-        const tag = tagMatch[0];
-        const endIdx = sql.indexOf(tag, i + tag.length);
-        if (endIdx < 0) return false;
-        i = endIdx + tag.length;
-        tokens.push({ kind: "other" });
-        continue;
-      }
-    }
-
-    // Quoted strings / identifiers: '...', "...", `...`
-    if (ch === "'" || ch === '"' || (dialect === "mysql" && ch === "`")) {
-      const quote = ch;
-      const allowBackslash = dialect === "mysql" && quote !== "`";
-      i++;
-      let closed = false;
-      while (i < len) {
-        if (allowBackslash && sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-          } else {
-            i++;
-            closed = true;
-            break;
-          }
-        } else {
-          i++;
-        }
-      }
-      if (!closed) return false;
-      tokens.push({ kind: "other" });
-      continue;
-    }
-
-    if (ch === ";" || ch === "(" || ch === ")" || ch === ".") {
-      tokens.push({ kind: "punct", value: ch });
-      i++;
-      continue;
-    }
-
-    if (/[A-Za-z_]/.test(ch)) {
-      let end = i + 1;
-      while (end < len && /[A-Za-z0-9_$]/.test(sql[end])) {
-        end++;
-      }
-      tokens.push({ kind: "word", value: sql.slice(i, end).toUpperCase() });
-      i = end;
-      continue;
-    }
-
-    i++;
-    tokens.push({ kind: "other" });
+  let tokens: SqlToken[];
+  let hasExecutableComment: boolean;
+  try {
+    ({ tokens, hasExecutableComment } = tokenizeSql(sql, dialect));
+  } catch {
+    return false;
+  }
+  if (dialect === "mysql" && hasExecutableComment) {
+    return false;
   }
 
   if (tokens.length === 0) return false;
 
   for (let t = 0; t < tokens.length; t++) {
     const tok = tokens[t];
-    if (tok.kind === "punct" && tok.value === ";" && t < tokens.length - 1) {
+    if (tok.kind === "semi" && t < tokens.length - 1) {
       return false;
     }
   }
 
   const last = tokens[tokens.length - 1];
-  const effective =
-    last.kind === "punct" && last.value === ";" ? tokens.slice(0, -1) : tokens;
+  const effective = last.kind === "semi" ? tokens.slice(0, -1) : tokens;
   if (effective.length === 0) return false;
 
   for (let t = 0; t < effective.length; t++) {
     const tok = effective[t];
     if (tok.kind !== "word") continue;
     const prev = t > 0 ? effective[t - 1] : undefined;
-    if (prev && prev.kind === "punct" && prev.value === ".") {
+    if (prev && prev.kind === "dot") {
       continue;
     }
     if (FORBIDDEN_READ_ONLY_KEYWORDS.has(tok.value)) {
@@ -410,7 +249,7 @@ export function isReadOnlySql(
   const skipLeadingParens = () => {
     while (idx < effective.length) {
       const cur = effective[idx];
-      if (cur.kind === "punct" && cur.value === "(") idx++;
+      if (cur.kind === "paren" && cur.value === "(") idx++;
       else break;
     }
   };
@@ -426,13 +265,13 @@ export function isReadOnlySql(
       idx++;
     }
     const maybeOpen = effective[idx];
-    if (maybeOpen?.kind === "punct" && maybeOpen.value === "(") {
+    if (maybeOpen?.kind === "paren" && maybeOpen.value === "(") {
       let depth = 1;
       idx++;
       while (idx < effective.length && depth > 0) {
         const cur = effective[idx];
-        if (cur.kind === "punct" && cur.value === "(") depth++;
-        else if (cur.kind === "punct" && cur.value === ")") depth--;
+        if (cur.kind === "paren" && cur.value === "(") depth++;
+        else if (cur.kind === "paren" && cur.value === ")") depth--;
         idx++;
       }
     }

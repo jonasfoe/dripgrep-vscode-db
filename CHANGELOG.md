@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
 ### Added
 - **Edit Connection & Rotate Password:** Added **DripDB: Edit Connection** and **DripDB: Rotate Password** (in the Explorer context menu, Manage Connections, and Command Palette) preserving the connection UUID and re-verifying TLS pins when host/port changes.
 - **Command Palette connection pickers:** Running Open in DripView, Test Connection, or Delete Connection without a tree selection now prompts you to pick a saved connection instead of doing nothing.

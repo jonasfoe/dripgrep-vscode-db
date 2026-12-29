@@ -62,6 +62,8 @@
     "onView:dripgrepDb.connectionsView",
     "onCommand:dripgrepDb.addConnection",
     "onCommand:dripgrepDb.manageConnections",
+    "onCommand:dripgrepDb.editConnection",
+    "onCommand:dripgrepDb.rotatePassword",
     "onCommand:dripgrepDb.openInDripView",
     "onCommand:dripgrepDb.testConnection",
     "onCommand:dripgrepDb.deleteConnection",
@@ -87,21 +89,29 @@
         "title": "DripDB: Manage Connections"
       },
       {
+        "command": "dripgrepDb.editConnection",
+        "title": "DripDB: Edit Connection"
+      },
+      {
+        "command": "dripgrepDb.rotatePassword",
+        "title": "DripDB: Rotate Password"
+      },
+      {
         "command": "dripgrepDb.openInDripView",
-        "title": "Open in DripView",
+        "title": "DripDB: Open in DripView",
         "icon": "$(table)"
       },
       {
         "command": "dripgrepDb.testConnection",
-        "title": "Test Connection"
+        "title": "DripDB: Test Connection"
       },
       {
         "command": "dripgrepDb.deleteConnection",
-        "title": "Delete Connection"
+        "title": "DripDB: Delete Connection"
       },
       {
         "command": "dripgrepDb.refreshSchema",
-        "title": "Refresh Schema",
+        "title": "DripDB: Refresh Schema",
         "icon": "$(refresh)"
       }
     ],
@@ -126,6 +136,16 @@
         },
         {
           "command": "dripgrepDb.testConnection",
+          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.editConnection",
+          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.rotatePassword",
           "when": "view == dripgrepDb.connectionsView && viewItem == connection",
           "group": "1_actions"
         },

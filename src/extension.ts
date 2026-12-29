@@ -373,10 +373,243 @@ async function openUriInDripView(
   });
 }
 
+async function pickConnection(
+  store: ConnectionStore,
+  title: string,
+  placeHolder: string
+): Promise<ConnectionMetadata | undefined> {
+  await store.ready();
+  const conns = store.list();
+  if (conns.length === 0) {
+    void vscode.window.showInformationMessage("No saved DripDB connections.");
+    return undefined;
+  }
+  const picked = await vscode.window.showQuickPick(
+    conns.map((c) => ({
+      label: `$(database) ${c.name}`,
+      description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}`,
+      conn: c,
+    })),
+    { title, placeHolder }
+  );
+  return picked?.conn;
+}
+
+async function promptEditConnection(
+  conn: ConnectionMetadata,
+  store: ConnectionStore,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): Promise<void> {
+  const label = dialectLabel(conn.dialect);
+
+  const name = await vscode.window.showInputBox({
+    title: `Edit ${label} Connection: Display Name`,
+    prompt: "Friendly label shown in DripGrep & DripDB Explorer",
+    value: conn.name,
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? undefined : "Display name is required"),
+  });
+  if (name === undefined) return;
+
+  const hostInput = await vscode.window.showInputBox({
+    title: `Edit ${label} Connection: Host`,
+    prompt: `${label} server hostname or IP address`,
+    value: conn.host,
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? undefined : "Host is required"),
+  });
+  if (hostInput === undefined) return;
+  const host = hostInput.trim();
+
+  const portStr = await vscode.window.showInputBox({
+    title: `Edit ${label} Connection: Port`,
+    prompt: `${label} port`,
+    value: String(conn.port),
+    ignoreFocusOut: true,
+    validateInput: (v) => {
+      const n = Number.parseInt(v.trim(), 10);
+      return Number.isInteger(n) && n >= 1 && n <= 65535
+        ? undefined
+        : "Enter a valid port (1-65535)";
+    },
+  });
+  if (portStr === undefined) return;
+  const port = Number.parseInt(portStr.trim(), 10);
+
+  const dbInput = await vscode.window.showInputBox({
+    title: `Edit ${label} Connection: Database`,
+    prompt: "Target database name",
+    value: conn.database,
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
+  });
+  if (dbInput === undefined) return;
+  const database = dbInput.trim();
+
+  const userInput = await vscode.window.showInputBox({
+    title: `Edit ${label} Connection: Username`,
+    prompt: `${label} username`,
+    value: conn.user,
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? undefined : "Username is required"),
+  });
+  if (userInput === undefined) return;
+  const user = userInput.trim();
+
+  const defaultPick = await vscode.window.showQuickPick(
+    [
+      {
+        label: "Yes (include in DripGrep searches by default)",
+        value: true,
+        picked: conn.defaultEnabled,
+      },
+      {
+        label: "No (only search when explicitly enabled)",
+        value: false,
+        picked: !conn.defaultEnabled,
+      },
+    ],
+    {
+      title: `Edit ${label} Connection: Default Search Inclusion`,
+      placeHolder: "Include this connection in DripGrep searches by default?",
+      ignoreFocusOut: true,
+    }
+  );
+  if (!defaultPick) return;
+
+  let ssl = conn.ssl;
+  let sslCertFingerprint256 = conn.sslCertFingerprint256;
+  let sslCertSummary = conn.sslCertSummary;
+  if (
+    conn.ssl === "pin-cert" &&
+    (host !== conn.host || port !== conn.port)
+  ) {
+    const updatedTls = await promptTlsModeAndPin({
+      dialect: conn.dialect,
+      host,
+      port,
+      title: `${name.trim()}: Host/Port Changed — Re-verify TLS`,
+    });
+    if (!updatedTls) return;
+    ssl = updatedTls.ssl;
+    sslCertFingerprint256 = updatedTls.sslCertFingerprint256;
+    sslCertSummary = updatedTls.sslCertSummary;
+  }
+
+  const {
+    sslCertFingerprint256: _oldFp,
+    sslCertSummary: _oldSummary,
+    ...restMeta
+  } = conn;
+  const updatedMeta: ConnectionMetadata = {
+    ...restMeta,
+    name: name.trim(),
+    host,
+    port,
+    database,
+    user,
+    ssl,
+    defaultEnabled: defaultPick.value,
+    ...(sslCertFingerprint256
+      ? { sslCertFingerprint256, sslCertSummary }
+      : {}),
+  };
+
+  const existingWithSecret = await store.getWithSecret(conn.id);
+  const password = existingWithSecret?.password ?? "";
+  const testParams: DbConnectionParams = {
+    ...updatedMeta,
+    password,
+    readOnly: true,
+  };
+  const eng = engineFor(conn.dialect, mysqlEngine, postgresEngine);
+
+  try {
+    const res = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Testing ${label} connection to ${updatedMeta.host}:${updatedMeta.port}/${updatedMeta.database}...`,
+      },
+      () => eng.testConnection(testParams)
+    );
+    await eng.closePool(conn.id);
+    await store.save(updatedMeta);
+    void vscode.window.showInformationMessage(
+      `Updated ${updatedMeta.name} (${label} ${res.version}, ${res.tableCount} tables).`
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const choice = await vscode.window.showErrorMessage(
+      `Connection test failed: ${msg}`,
+      "Save Anyway",
+      "Cancel"
+    );
+    if (choice === "Save Anyway") {
+      await eng.closePool(conn.id);
+      await store.save(updatedMeta);
+    }
+  }
+}
+
+async function promptRotatePassword(
+  conn: ConnectionMetadata,
+  store: ConnectionStore,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): Promise<void> {
+  const label = dialectLabel(conn.dialect);
+  const newPassword = await vscode.window.showInputBox({
+    title: `${conn.name}: Rotate Password`,
+    prompt: "Enter new password (stored securely in VS Code SecretStorage)",
+    password: true,
+    ignoreFocusOut: true,
+  });
+  if (newPassword === undefined) return;
+
+  const testParams: DbConnectionParams = {
+    ...conn,
+    password: newPassword,
+    readOnly: true,
+  };
+  const eng = engineFor(conn.dialect, mysqlEngine, postgresEngine);
+
+  try {
+    const res = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Testing new password for ${conn.name}...`,
+      },
+      () => eng.testConnection(testParams)
+    );
+    await eng.closePool(conn.id);
+    await store.save(conn, newPassword);
+    void vscode.window.showInformationMessage(
+      `Password updated for ${conn.name} (${label} ${res.version}, ${res.tableCount} tables).`
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const choice = await vscode.window.showErrorMessage(
+      `Connection test failed with new password: ${msg}`,
+      "Save Anyway",
+      "Cancel"
+    );
+    if (choice === "Save Anyway") {
+      await eng.closePool(conn.id);
+      await store.save(conn, newPassword);
+    }
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const store = new ConnectionStore(context);
   const mysqlEngine = new MysqlEngine();
   const postgresEngine = new PostgresEngine();
+  const poolCleanupSub = store.onDidChange(() => {
+    const activeIds = new Set(store.list().map((c) => c.id));
+    void mysqlEngine.prunePools(activeIds);
+    void postgresEngine.prunePools(activeIds);
+  });
   const treeProvider = new ConnectionsTreeProvider(
     store,
     mysqlEngine,
@@ -438,6 +671,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         [
           { label: "$(table) Open in DripView", id: "open" },
           { label: "$(plug) Test Connection", id: "test" },
+          { label: "$(edit) Edit Connection", id: "edit" },
+          { label: "$(key) Rotate Password", id: "password" },
           { label: "$(shield) Configure TLS / Re-pin Certificate", id: "tls" },
           { label: "$(refresh) Refresh Cached Schema", id: "refresh" },
           { label: "$(trash) Delete Connection", id: "delete" },
@@ -458,6 +693,12 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
             kind: "connection",
             conn,
           } satisfies DbTreeNode);
+          break;
+        case "edit":
+          await promptEditConnection(conn, store, mysqlEngine, postgresEngine);
+          break;
+        case "password":
+          await promptRotatePassword(conn, store, mysqlEngine, postgresEngine);
           break;
         case "tls": {
           const updatedTls = await promptTlsModeAndPin({
@@ -517,20 +758,69 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     }
   );
 
+  const editCmd = vscode.commands.registerCommand(
+    "dripgrepDb.editConnection",
+    async (node?: DbTreeNode) => {
+      const conn =
+        node && "conn" in node
+          ? node.conn
+          : await pickConnection(
+              store,
+              "Edit Database Connection",
+              "Select a connection to edit"
+            );
+      if (!conn) return;
+      await promptEditConnection(conn, store, mysqlEngine, postgresEngine);
+    }
+  );
+
+  const rotatePasswordCmd = vscode.commands.registerCommand(
+    "dripgrepDb.rotatePassword",
+    async (node?: DbTreeNode) => {
+      const conn =
+        node && "conn" in node
+          ? node.conn
+          : await pickConnection(
+              store,
+              "Rotate Database Password",
+              "Select a connection to update its password"
+            );
+      if (!conn) return;
+      await promptRotatePassword(conn, store, mysqlEngine, postgresEngine);
+    }
+  );
+
   const openCmd = vscode.commands.registerCommand(
     "dripgrepDb.openInDripView",
     async (node?: DbTreeNode) => {
-      if (!node || node.kind === "error") return;
-      const uriStr = formatDripDbUri(node.conn.dialect, node.conn.id);
-      const table = node.kind === "table" ? node.table.name : undefined;
-      await openUriInDripView(uriStr, table);
+      if (node && node.kind === "error") return;
+      if (node) {
+        const uriStr = formatDripDbUri(node.conn.dialect, node.conn.id);
+        const table = node.kind === "table" ? node.table.name : undefined;
+        await openUriInDripView(uriStr, table);
+        return;
+      }
+      const conn = await pickConnection(
+        store,
+        "Open Connection in DripView",
+        "Select a database connection to open"
+      );
+      if (!conn) return;
+      await openUriInDripView(formatDripDbUri(conn.dialect, conn.id));
     }
   );
 
   const testCmd = vscode.commands.registerCommand(
     "dripgrepDb.testConnection",
     async (node?: DbTreeNode) => {
-      const conn = node && "conn" in node ? node.conn : undefined;
+      const conn =
+        node && "conn" in node
+          ? node.conn
+          : await pickConnection(
+              store,
+              "Test Database Connection",
+              "Select a connection to test"
+            );
       if (!conn) return;
       const params = await store.getWithSecret(conn.id);
       if (!params) return;
@@ -566,7 +856,14 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const deleteCmd = vscode.commands.registerCommand(
     "dripgrepDb.deleteConnection",
     async (node?: DbTreeNode) => {
-      const conn = node && "conn" in node ? node.conn : undefined;
+      const conn =
+        node && "conn" in node
+          ? node.conn
+          : await pickConnection(
+              store,
+              "Delete Database Connection",
+              "Select a connection to delete"
+            );
       if (!conn) return;
       const confirm = await vscode.window.showWarningMessage(
         `Delete saved connection "${conn.name}"?`,
@@ -583,10 +880,13 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
 
   context.subscriptions.push(
     store,
+    poolCleanupSub,
     treeProvider,
     treeView,
     addCmd,
     manageCmd,
+    editCmd,
+    rotatePasswordCmd,
     openCmd,
     testCmd,
     refreshCmd,

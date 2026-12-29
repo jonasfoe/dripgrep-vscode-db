@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Edit Connection & Rotate Password:** Added **DripDB: Edit Connection** and **DripDB: Rotate Password** (in the Explorer context menu, Manage Connections, and Command Palette) preserving the connection UUID and re-verifying TLS pins when host/port changes.
+- **Command Palette connection pickers:** Running Open in DripView, Test Connection, or Delete Connection without a tree selection now prompts you to pick a saved connection instead of doing nothing.
+- **Whole-word schema search support:** Added optional `matchWholeWord` handling to `dataSearchSource` v1 schema searches.
+
+### Fixed
+- **Connection save ordering & cross-window pool cleanup:** Stored passwords in `SecretStorage` before broadcasting updated connection metadata, and closed cached MySQL/PostgreSQL pools automatically when a connection is deleted from another window.
+- **MySQL case-sensitive pagination & counts:** Pushed case-sensitive string filtering into SQL (`utf8mb4_bin`) so `LIMIT`/`OFFSET`, `hasMore`, and `COUNT(*)` stay accurate without client-side post-filtering.
+- **PostgreSQL materialized views & schema qualification:** Loaded columns and descriptions via `pg_attribute` (including materialized views and foreign/partitioned tables) and always qualified tables with their schema name (`"public"."table"`).
+- **Exact `DECIMAL`/`NUMERIC`, `money`, and strict `DATE`/`TIME` filtering:** Preserved decimal precision as strings, matched PostgreSQL `money` via `::text`, validated strict ISO dates/times (using `CAST(... AS CHAR) LIKE` for MySQL date/time globs), and aligned `year` as integer.
+- **Column glob & URI parsing:** Matched allowed column filters using globs (matching `dripgrep`) and handled malformed percent-encoding in `dripdb://` URIs without throwing.
+- **PostgreSQL pinned TLS handshake stability:** Failed promptly when the server closes during TLS handshake and guarded against mid-handshake stream destruction.
+
 ## [0.6.2] - 2026-12-29
 
 ### Security

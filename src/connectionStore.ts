@@ -216,6 +216,9 @@ export class ConnectionStore implements DisposableLike {
     password?: string
   ): Promise<void> {
     await this.ready();
+    if (password !== undefined) {
+      await this.context.secrets.store(`${SECRET_PREFIX}${meta.id}`, password);
+    }
     const all = this.list();
     const idx = all.findIndex((c) => c.id === meta.id);
     if (idx >= 0) {
@@ -231,9 +234,6 @@ export class ConnectionStore implements DisposableLike {
       await this.context.secrets.store(SHARED_CONNECTIONS_SECRET_KEY, serialized);
     } catch {
       // Keep local save resilient if OS keyring/SecretStorage fails transiently.
-    }
-    if (password !== undefined) {
-      await this.context.secrets.store(`${SECRET_PREFIX}${meta.id}`, password);
     }
     this.fireChange();
   }

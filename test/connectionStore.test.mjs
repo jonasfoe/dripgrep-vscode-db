@@ -213,3 +213,47 @@ test("ConnectionStore falls back to globalState when SecretStorage read returns 
   assert.deepEqual(store.list(), [conn]);
   store.dispose();
 });
+
+test("ConnectionStore.save stores password before broadcasting shared metadata change", async () => {
+  const sharedSecrets = createSharedSecrets();
+  const storeA = new ConnectionStore({
+    globalState: createMemento(),
+    secrets: sharedSecrets,
+  });
+  const storeB = new ConnectionStore({
+    globalState: createMemento(),
+    secrets: sharedSecrets,
+  });
+  await storeA.ready();
+  await storeB.ready();
+
+  const observed = [];
+  storeB.onDidChange(() => {
+    void storeB.getWithSecret("conn-order").then((p) => {
+      observed.push(p?.password ?? null);
+    });
+  });
+
+  const conn = sampleConn("conn-order", "Order Test");
+  await storeA.save(conn, "first-pw");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(observed[0], "first-pw");
+
+  // Also check secret ordering synchronously at SHARED_CONNECTIONS_SECRET_KEY write time
+  const writes = [];
+  const origStore = sharedSecrets.store.bind(sharedSecrets);
+  sharedSecrets.store = async (key, value) => {
+    writes.push(key);
+    return origStore(key, value);
+  };
+  await storeA.save({ ...conn, name: "Order Test Renamed" }, "rotated-pw");
+  assert.deepEqual(writes, [
+    "dripgrepDb.password.conn-order",
+    SHARED_CONNECTIONS_SECRET_KEY,
+  ]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(observed[1], "rotated-pw");
+
+  storeA.dispose();
+  storeB.dispose();
+});

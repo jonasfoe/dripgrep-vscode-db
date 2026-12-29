@@ -153,6 +153,7 @@ function buildPgWhereClause(
   if (
     colKind === "int" ||
     colKind === "float" ||
+    colKind === "decimal" ||
     colKind === "bool" ||
     colKind === "uuid"
   ) {
@@ -261,6 +262,21 @@ export class PostgresEngine {
     await entry.pool.end().catch(() => {});
   }
 
+  public async prunePools(activeIds: ReadonlySet<string>): Promise<void> {
+    const staleIds: string[] = [];
+    for (const id of this.pools.keys()) {
+      if (!activeIds.has(id)) {
+        staleIds.push(id);
+      }
+    }
+    for (const id of this.catalogs.keys()) {
+      if (!activeIds.has(id)) {
+        this.catalogs.delete(id);
+      }
+    }
+    await Promise.all(staleIds.map((id) => this.closePool(id)));
+  }
+
   public async disposeAll(): Promise<void> {
     this.catalogs.clear();
     const entries = [...this.pools.values()];
@@ -288,10 +304,11 @@ export class PostgresEngine {
       );
       const cntRes = await client.query<{ cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
-         FROM information_schema.tables
-         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-           AND table_schema !~ '^pg_toast'
-           AND table_type IN ('BASE TABLE', 'VIEW')`
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname !~ '^pg_toast'`
       );
       return {
         version: String(verRes.rows[0]?.ver ?? "unknown"),
@@ -342,19 +359,25 @@ export class PostgresEngine {
         udt_name: string;
         ordinal_position: number;
       }>(
-        `SELECT table_schema AS schema_name,
-                table_name,
-                column_name,
-                data_type,
-                udt_name,
-                ordinal_position
-         FROM information_schema.columns
-         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-           AND table_schema !~ '^pg_toast'
-         ORDER BY CASE WHEN table_schema = 'public' THEN 0 ELSE 1 END,
-                  table_schema,
-                  table_name,
-                  ordinal_position`
+        `SELECT n.nspname AS schema_name,
+                c.relname AS table_name,
+                a.attname AS column_name,
+                pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                t.typname AS udt_name,
+                a.attnum AS ordinal_position
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_type t ON t.oid = a.atttypid
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname !~ '^pg_toast'
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+         ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END,
+                  n.nspname,
+                  c.relname,
+                  a.attnum`
       ),
       pool.query<{
         schema_name: string;
@@ -901,10 +924,19 @@ export class PostgresEngine {
       await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
 
       const res = await client.query<unknown[]>({
-        text: `SELECT column_name, data_type, is_nullable, column_default
-               FROM information_schema.columns
-               WHERE table_schema = $1 AND table_name = $2
-               ORDER BY ordinal_position`,
+        text: `SELECT a.attname AS column_name,
+                      pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                      CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+                      pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default
+               FROM pg_attribute a
+               JOIN pg_class c ON c.oid = a.attrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+               WHERE n.nspname = $1
+                 AND c.relname = $2
+                 AND a.attnum > 0
+                 AND NOT a.attisdropped
+               ORDER BY a.attnum`,
         values: [
           tableInfo.schema ?? "public",
           tableInfo.rawName ?? tableInfo.name,

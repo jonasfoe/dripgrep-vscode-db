@@ -27,7 +27,7 @@ test("PostgreSQL DripDB URI, identifiers, and type classification", () => {
   });
 
   assert.equal(quotePostgresIdent('weird"col'), '"weird""col"');
-  assert.equal(quotePostgresTable("public", "Customer"), '"Customer"');
+  assert.equal(quotePostgresTable("public", "Customer"), '"public"."Customer"');
   assert.equal(
     quotePostgresTable("analytics", "user_events"),
     '"analytics"."user_events"'
@@ -36,12 +36,15 @@ test("PostgreSQL DripDB URI, identifiers, and type classification", () => {
   assert.equal(classifyPostgresType("boolean", "bool"), "bool");
   assert.equal(classifyPostgresType("integer", "int4"), "int");
   assert.equal(classifyPostgresType("bigint", "int8"), "int");
-  assert.equal(classifyPostgresType("numeric", "numeric"), "float");
+  assert.equal(classifyPostgresType("numeric", "numeric"), "decimal");
+  assert.equal(classifyPostgresType("numeric(18,4)", "numeric"), "decimal");
+  assert.equal(classifyPostgresType("money", "money"), "string");
   assert.equal(classifyPostgresType("double precision", "float8"), "float");
   assert.equal(classifyPostgresType("uuid", "uuid"), "uuid");
   assert.equal(classifyPostgresType("bytea", "bytea"), "binary");
   assert.equal(classifyPostgresType("timestamp without time zone", "timestamp"), "date");
-  assert.equal(classifyPostgresType("character varying", "varchar"), "string");
+  assert.equal(classifyPostgresType("time without time zone", "time"), "time");
+  assert.equal(classifyPostgresType("character varying(64)", "varchar"), "string");
   assert.equal(classifyPostgresType("jsonb", "jsonb"), "string");
 
   assert.deepEqual(
@@ -294,4 +297,99 @@ test("PostgresEngine.runReadOnlyQuery uses Extended Query Protocol and discards 
     () => engine.runReadOnlyQuery(params, "COPY (SELECT 1) TO PROGRAM 'id'"),
     /read-only queries/i
   );
+});
+
+test("PostgresEngine loads materialized view columns via pg_attribute and prunes removed pools", async () => {
+  const engine = new PostgresEngine();
+  const params = {
+    id: "matview-pg",
+    name: "MatView PG",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "analytics",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  const issuedSql = [];
+  const fakePool = {
+    async query(sql) {
+      issuedSql.push(String(sql));
+      if (String(sql).includes("pg_index")) {
+        return { rows: [] };
+      }
+      if (String(sql).includes("pg_attribute")) {
+        return {
+          rows: [
+            {
+              schema_name: "public",
+              table_name: "daily_mv",
+              column_name: "total_amount",
+              data_type: "numeric(18,4)",
+              udt_name: "numeric",
+              ordinal_position: 1,
+            },
+          ],
+        };
+      }
+      return {
+        rows: [
+          {
+            schema_name: "public",
+            table_name: "daily_mv",
+            est_rows: "50",
+          },
+        ],
+      };
+    },
+    async connect() {
+      return {
+        async query(arg) {
+          const text = typeof arg === "string" ? arg : arg.text;
+          issuedSql.push(text);
+          if (text.includes("pg_attribute")) {
+            return {
+              rows: [["total_amount", "numeric(18,4)", "YES", null]],
+              fields: [
+                { name: "column_name", dataTypeID: 25 },
+                { name: "data_type", dataTypeID: 25 },
+                { name: "is_nullable", dataTypeID: 25 },
+                { name: "column_default", dataTypeID: 25 },
+              ],
+            };
+          }
+          return { rows: [], fields: [] };
+        },
+        release() {},
+      };
+    },
+    async end() {},
+  };
+  engine.getPool = () => fakePool;
+
+  const catalog = await engine.loadCatalog(params, true);
+  assert.ok(issuedSql.some((s) => s.includes("pg_attribute")));
+  assert.ok(!issuedSql.some((s) => s.includes("information_schema.columns")));
+  assert.equal(catalog.tables[0].name, "daily_mv");
+  assert.equal(catalog.tables[0].columns[0].column, "total_amount");
+
+  issuedSql.length = 0;
+  const desc = await engine.describeTable(params, "daily_mv");
+  assert.ok(issuedSql.some((s) => s.includes("pg_attribute")));
+  assert.deepEqual(desc.rows, [["total_amount", "numeric(18,4)", "YES", null]]);
+
+  // prunePools closes stale pools and keeps active ones
+  let closedKeep = false;
+  let closedDrop = false;
+  engine.pools.set("keep", { signature: "s1", pool: { async end() { closedKeep = true; } } });
+  engine.pools.set("drop", { signature: "s2", pool: { async end() { closedDrop = true; } } });
+  await engine.prunePools(new Set(["keep"]));
+  assert.equal(closedKeep, false);
+  assert.equal(closedDrop, true);
+  assert.equal(engine.pools.has("keep"), true);
+  assert.equal(engine.pools.has("drop"), false);
 });

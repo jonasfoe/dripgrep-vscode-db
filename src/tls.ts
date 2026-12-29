@@ -267,7 +267,9 @@ export function buildMysqlTlsOptions(
 export class PinnedPostgresTlsStream extends Duplex {
   private readonly expectedFingerprint256: string;
   private tcpSocket: net.Socket | null = null;
+  private pendingTlsSocket: tls.TLSSocket | null = null;
   private tlsSocket: tls.TLSSocket | null = null;
+  private aborted = false;
   private noDelay = false;
   private keepAlive = false;
   private keepAliveDelay = 0;
@@ -290,6 +292,10 @@ export class PinnedPostgresTlsStream extends Duplex {
           new Error("Pinned TLS certificate verification requires TCP host/port connections.")
         );
       });
+      return this;
+    }
+
+    if (this.destroyed || this.aborted) {
       return this;
     }
 
@@ -330,7 +336,7 @@ export class PinnedPostgresTlsStream extends Duplex {
     });
 
     tcpSocket.on("data", (chunk: Buffer) => {
-      if (!awaitingSslReply || settledPreTls) return;
+      if (!awaitingSslReply || settledPreTls || this.destroyed || this.aborted) return;
       if (chunk.length === 0) return;
 
       awaitingSslReply = false;
@@ -357,6 +363,13 @@ export class PinnedPostgresTlsStream extends Duplex {
           servername: resolveServerName(targetHost),
         },
         () => {
+          if (settledPreTls || this.destroyed || this.aborted) {
+            settledPreTls = true;
+            this.pendingTlsSocket = null;
+            tlsSocket.removeAllListeners();
+            tlsSocket.destroy();
+            return;
+          }
           const pinErr = verifyPeerCertificatePin(
             tlsSocket,
             this.expectedFingerprint256,
@@ -365,6 +378,7 @@ export class PinnedPostgresTlsStream extends Duplex {
           );
           if (pinErr) {
             settledPreTls = true;
+            this.pendingTlsSocket = null;
             tlsSocket.removeAllListeners();
             tlsSocket.destroy();
             this.destroy(pinErr);
@@ -372,6 +386,7 @@ export class PinnedPostgresTlsStream extends Duplex {
           }
 
           settledPreTls = true;
+          this.pendingTlsSocket = null;
           this.tlsSocket = tlsSocket;
           if (this.noDelay) {
             tlsSocket.setNoDelay(true);
@@ -404,11 +419,25 @@ export class PinnedPostgresTlsStream extends Duplex {
         }
       );
 
+      this.pendingTlsSocket = tlsSocket;
+
       tlsSocket.once("error", (err) => {
         if (!settledPreTls) {
           settledPreTls = true;
+          this.pendingTlsSocket = null;
+          tlsSocket.removeAllListeners();
           tlsSocket.destroy();
           this.destroy(err);
+        }
+      });
+
+      tlsSocket.once("close", () => {
+        if (!settledPreTls) {
+          settledPreTls = true;
+          this.pendingTlsSocket = null;
+          tlsSocket.removeAllListeners();
+          tlsSocket.destroy();
+          this.destroy(new Error("TLS connection closed before handshake completed."));
         }
       });
     });
@@ -495,6 +524,11 @@ export class PinnedPostgresTlsStream extends Duplex {
     err: Error | null,
     callback: (error?: Error | null) => void
   ): void {
+    this.aborted = true;
+    if (this.pendingTlsSocket && !this.pendingTlsSocket.destroyed) {
+      this.pendingTlsSocket.destroy();
+    }
+    this.pendingTlsSocket = null;
     if (this.tlsSocket && !this.tlsSocket.destroyed) {
       this.tlsSocket.destroy();
     }

@@ -33,6 +33,7 @@ test("DripDB URI formatting and parsing roundtrip", () => {
   assert.deepEqual(parseDripDbUri(uri), { dialect: "mysql", id: "conn-123" });
   assert.equal(parseDripDbUri("file:///tmp/data.parquet"), null);
   assert.equal(parseDripDbUri("dripdb://unknown/1"), null);
+  assert.equal(parseDripDbUri("dripdb://mysql/%E0%A4%A"), null);
 });
 
 test("globToRegExp and isBroadWildcardGlob enforce safe column patterns", () => {
@@ -51,8 +52,11 @@ test("globToRegExp and isBroadWildcardGlob enforce safe column patterns", () => 
 test("classifyMysqlType and buildWherePredicate filter incompatible types safely", () => {
   assert.equal(classifyMysqlType("tinyint", "tinyint(1)"), "bool");
   assert.equal(classifyMysqlType("int", "int"), "int");
-  assert.equal(classifyMysqlType("decimal", "decimal(10,2)"), "float");
+  assert.equal(classifyMysqlType("year", "year"), "int");
+  assert.equal(classifyMysqlType("decimal", "decimal(10,2)"), "decimal");
   assert.equal(classifyMysqlType("varchar", "varchar(60)"), "string");
+  assert.equal(classifyMysqlType("date", "date"), "date");
+  assert.equal(classifyMysqlType("time", "time"), "time");
   assert.equal(classifyMysqlType("blob", "blob"), "binary");
 
   assert.deepEqual(buildWherePredicate("42", "int"), {
@@ -64,12 +68,39 @@ test("classifyMysqlType and buildWherePredicate filter incompatible types safely
   assert.deepEqual(buildWherePredicate("alice", "int"), { skip: true });
   assert.deepEqual(buildWherePredicate("4*", "int"), { skip: true });
 
+  assert.deepEqual(buildWherePredicate("12345678901234567.89", "decimal"), {
+    skip: false,
+    op: "=",
+    param: "12345678901234567.89",
+    isString: false,
+  });
   assert.deepEqual(buildWherePredicate("19.99", "float"), {
     skip: false,
     op: "=",
     param: 19.99,
     isString: false,
   });
+  assert.deepEqual(buildWherePredicate("alice", "date"), { skip: true });
+  assert.deepEqual(buildWherePredicate("9999-99-99", "date"), { skip: true });
+  assert.deepEqual(buildWherePredicate("2025-01-15", "date"), {
+    skip: false,
+    op: "=",
+    param: "2025-01-15",
+    isString: false,
+  });
+  assert.deepEqual(buildWherePredicate("2025-*", "date"), {
+    skip: false,
+    op: "LIKE",
+    param: "2025-%",
+    isString: true,
+  });
+  assert.deepEqual(buildWherePredicate("14:30:00", "time"), {
+    skip: false,
+    op: "=",
+    param: "14:30:00",
+    isString: false,
+  });
+  assert.deepEqual(buildWherePredicate("25:00", "time"), { skip: true });
   assert.deepEqual(buildWherePredicate("true", "bool"), {
     skip: false,
     op: "=",
@@ -92,8 +123,16 @@ test("classifyMysqlType and buildWherePredicate filter incompatible types safely
 test("quoteMysqlIdent, findUtf8Spans, and isReadOnlySql", () => {
   assert.equal(quoteMysqlIdent("weird`table"), "`weird``table`");
 
+  const { columnAllowed } = require(path.join(rootDir, "dist", "core.cjs"));
+  assert.equal(columnAllowed("user_email", ["*email*"]), true);
+  assert.equal(columnAllowed("user_1", ["user_?"]), true);
+  assert.equal(columnAllowed("user_12", ["user_?"]), false);
+
   assert.deepEqual(findUtf8Spans("über_email", "email", false, false), [
     { start: 6, end: 11 },
+  ]);
+  assert.deepEqual(findUtf8Spans("user id customer_id valid", "id", false, false, true), [
+    { start: 5, end: 7 },
   ]);
 
   assert.equal(isReadOnlySql("SELECT * FROM Customer LIMIT 10"), true);
@@ -550,4 +589,79 @@ test("MysqlEngine emits tables first under schema browse, respects maxMatchesPer
     colMatches.map((m) => [m.kind, m.table, m.column]),
     [["schema", "BetaCustomer", "customer_id"]]
   );
+});
+
+test("MysqlEngine pushes case-sensitive filtering into SQL for exact pagination and prunes removed pools", async () => {
+  const engine = new MysqlEngine();
+  const params = {
+    id: "cs-my",
+    name: "CS MySQL",
+    dialect: "mysql",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "app",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+  engine.catalogs.set(params.id, {
+    database: "app",
+    loadedAt: Date.now(),
+    tables: [
+      {
+        name: "users",
+        estimatedRows: 100,
+        columns: [
+          { table: "users", column: "email", dataType: "varchar", columnType: "varchar(120)", indexed: true, ordinalPosition: 1 },
+          { table: "users", column: "created_at", dataType: "date", columnType: "date", indexed: false, ordinalPosition: 2 },
+        ],
+      },
+    ],
+  });
+
+  const queries = [];
+  engine.getPool = () => ({
+    async query(arg) {
+      queries.push(arg);
+      if (String(arg.sql).includes("COUNT(*)")) {
+        return [[{ cnt: 1 }], []];
+      }
+      return [[["Alice@Example.com", "2025-01-15"], ["Alice@Example.com", "2025-01-16"]], [{ name: "email", columnType: 253 }, { name: "created_at", columnType: 10 }]];
+    },
+  });
+
+  const res = await engine.getTableData(params, "users", 0, 1, undefined, undefined, 5000, {
+    column: "email",
+    value: "Alice@Example.com",
+    matchCase: true,
+  });
+  assert.equal(res.hasMore, true);
+  assert.equal(res.totalRows, 1);
+  assert.equal(res.totalRowsEstimated, false);
+  assert.match(queries[0].sql, /CONVERT\(`email` USING utf8mb4\) COLLATE utf8mb4_bin = CONVERT\(\? USING utf8mb4\) COLLATE utf8mb4_bin/);
+  assert.deepEqual(queries[0].values.slice(0, 2), ["Alice@Example.com", "Alice@Example.com"]);
+
+  // Date LIKE query uses CAST(... AS CHAR)
+  queries.length = 0;
+  await engine.getTableData(params, "users", 0, 10, undefined, undefined, 5000, {
+    column: "created_at",
+    value: "2025-*",
+    matchCase: false,
+  });
+  assert.match(queries[0].sql, /CAST\(`created_at` AS CHAR\) LIKE \?/);
+
+  // prunePools closes stale pools and keeps active ones
+  let closedA = false;
+  let closedB = false;
+  engine.pools.set("keep", { signature: "s1", pool: { async end() { closedA = true; } } });
+  engine.pools.set("drop", { signature: "s2", pool: { async end() { closedB = true; } } });
+  engine.catalogs.set("drop", { database: "app", loadedAt: Date.now(), tables: [] });
+  await engine.prunePools(new Set(["keep"]));
+  assert.equal(closedA, false);
+  assert.equal(closedB, true);
+  assert.equal(engine.pools.has("keep"), true);
+  assert.equal(engine.pools.has("drop"), false);
+  assert.equal(engine.catalogs.has("drop"), false);
 });

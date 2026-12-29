@@ -8,8 +8,8 @@ import {
   formatDripDbUri,
   globToRegExp,
   isBroadWildcardGlob,
-  matchesWhereCaseSensitive,
   quoteMysqlIdent,
+  type ColumnValueKind,
 } from "./glob";
 import type {
   CatalogColumn,
@@ -464,6 +464,34 @@ export function buildTimedSelectSql(
   return `SELECT /*+ MAX_EXECUTION_TIME(${safeMs}) */ ${selectBody}`;
 }
 
+function buildMysqlWhereClause(
+  column: string,
+  colKind: ColumnValueKind,
+  op: "=" | "LIKE",
+  param: string | number,
+  isString: boolean,
+  matchCase: boolean
+): { clause: string; values: unknown[] } {
+  const qCol = quoteMysqlIdent(column);
+  const escapeClause = op === "LIKE" ? " ESCAPE '\\\\'" : "";
+  if ((colKind === "date" || colKind === "time") && op === "LIKE") {
+    return {
+      clause: `CAST(${qCol} AS CHAR) LIKE ?${escapeClause}`,
+      values: [param],
+    };
+  }
+  if (matchCase && isString) {
+    return {
+      clause: `${qCol} ${op} ?${escapeClause} AND CONVERT(${qCol} USING utf8mb4) COLLATE utf8mb4_bin ${op} CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin${escapeClause}`,
+      values: [param, param],
+    };
+  }
+  return {
+    clause: `${qCol} ${op} ?${escapeClause}`,
+    values: [param],
+  };
+}
+
 export class MysqlEngine {
   private readonly pools = new Map<string, PoolEntry>();
   private readonly catalogs = new Map<string, CatalogInfo>();
@@ -516,6 +544,26 @@ export class MysqlEngine {
     if (!entry) return;
     this.pools.delete(id);
     await entry.pool.end().catch(() => {});
+  }
+
+  public async prunePools(activeIds: ReadonlySet<string>): Promise<void> {
+    const staleIds: string[] = [];
+    for (const id of this.pools.keys()) {
+      if (!activeIds.has(id)) {
+        staleIds.push(id);
+      }
+    }
+    for (const id of this.catalogs.keys()) {
+      if (!activeIds.has(id)) {
+        this.catalogs.delete(id);
+      }
+    }
+    for (const id of this.serverFlavors.keys()) {
+      if (!activeIds.has(id)) {
+        this.serverFlavors.delete(id);
+      }
+    }
+    await Promise.all(staleIds.map((id) => this.closePool(id)));
   }
 
   public async disposeAll(): Promise<void> {
@@ -717,6 +765,7 @@ export class MysqlEngine {
           interface CandidateTask {
             table: CatalogTable;
             col: CatalogColumn;
+            colKind: ColumnValueKind;
             op: "=" | "LIKE";
             param: string | number;
             isString: boolean;
@@ -758,6 +807,7 @@ export class MysqlEngine {
               tasks.push({
                 table,
                 col,
+                colKind,
                 op: pred.op,
                 param: pred.param,
                 isString: pred.isString,
@@ -785,17 +835,19 @@ export class MysqlEngine {
               if (remaining <= 0) return;
 
               const rowLimit = Math.min(perTableLimit, remaining);
-              const fetchLimit =
-                query.matchCase && task.isString
-                  ? Math.min(rowLimit * 3, 1000)
-                  : rowLimit;
-
               const qTable = quoteMysqlIdent(task.table.name);
               const qCol = quoteMysqlIdent(task.col.column);
-              const escapeClause = task.op === "LIKE" ? " ESCAPE '\\\\'" : "";
+              const whereBuilt = buildMysqlWhereClause(
+                task.col.column,
+                task.colKind,
+                task.op,
+                task.param,
+                task.isString,
+                query.matchCase
+              );
               const isMariaDb = this.serverFlavors.get(params.id) === true;
               const sql = buildTimedSelectSql(
-                `${qCol} AS __val FROM ${qTable} WHERE ${qCol} ${task.op} ?${escapeClause} LIMIT ?`,
+                `${qCol} AS __val FROM ${qTable} WHERE ${whereBuilt.clause} LIMIT ?`,
                 timeoutMs,
                 isMariaDb
               );
@@ -803,7 +855,7 @@ export class MysqlEngine {
               try {
                 const [rows] = await pool.query<mysql.RowDataPacket[]>({
                   sql,
-                  values: [task.param, fetchLimit],
+                  values: [...whereBuilt.values, rowLimit],
                   timeout: timeoutMs + 1000,
                 });
                 if (isCancelled()) return;
@@ -817,14 +869,6 @@ export class MysqlEngine {
                   if (valueMatches + matchedEvents.length >= maxTotal) break;
 
                   const valStr = formatMatchValue(row.__val);
-                  if (
-                    query.matchCase &&
-                    task.isString &&
-                    !matchesWhereCaseSensitive(valStr, rawVal)
-                  ) {
-                    continue;
-                  }
-
                   matchedEvents.push({
                     type: "match",
                     path: uri,
@@ -918,7 +962,6 @@ export class MysqlEngine {
     const qTable = quoteMysqlIdent(tableInfo.name);
     let whereClause = "";
     let whereValues: unknown[] = [];
-    let caseSensitiveStringColIdx = -1;
 
     if (where) {
       const colIdx = tableInfo.columns.findIndex(
@@ -947,12 +990,16 @@ export class MysqlEngine {
           timeMs: 0,
         };
       }
-      const escapeClause = pred.op === "LIKE" ? " ESCAPE '\\\\'" : "";
-      whereClause = ` WHERE ${quoteMysqlIdent(colInfo.column)} ${pred.op} ?${escapeClause}`;
-      whereValues = [pred.param];
-      if (where.matchCase && pred.isString) {
-        caseSensitiveStringColIdx = colIdx;
-      }
+      const whereBuilt = buildMysqlWhereClause(
+        colInfo.column,
+        colKind,
+        pred.op,
+        pred.param,
+        pred.isString,
+        Boolean(where.matchCase)
+      );
+      whereClause = ` WHERE ${whereBuilt.clause}`;
+      whereValues = whereBuilt.values;
     }
 
     let orderClause = "";
@@ -986,24 +1033,15 @@ export class MysqlEngine {
 
     const rawArrayRows = rows as unknown as unknown[][];
     const hasMore = rawArrayRows.length > safeSize;
-    const slicedRawRows = hasMore
+    const pageRawRows = hasMore
       ? rawArrayRows.slice(0, safeSize)
       : rawArrayRows;
-    const filteredRawRows =
-      caseSensitiveStringColIdx >= 0 && where
-        ? slicedRawRows.filter((r) =>
-            matchesWhereCaseSensitive(
-              formatMatchValue(r[caseSensitiveStringColIdx]),
-              where.value
-            )
-          )
-        : slicedRawRows;
 
     let totalRows: number;
     let totalRowsEstimated: boolean;
 
-    if (!hasMore && caseSensitiveStringColIdx < 0) {
-      totalRows = offset + filteredRawRows.length;
+    if (!hasMore) {
+      totalRows = offset + pageRawRows.length;
       totalRowsEstimated = false;
       if (!where) {
         tableInfo.exactRowCount = totalRows;
@@ -1011,16 +1049,13 @@ export class MysqlEngine {
     } else if (!where && tableInfo.exactRowCount !== undefined) {
       totalRows = tableInfo.exactRowCount;
       totalRowsEstimated = false;
-    } else if (
-      tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE ||
-      caseSensitiveStringColIdx >= 0
-    ) {
+    } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
       totalRows = !where
-        ? Math.max(tableInfo.estimatedRows, offset + filteredRawRows.length + (hasMore ? 1 : 0))
-        : offset + filteredRawRows.length;
-      totalRowsEstimated = hasMore || caseSensitiveStringColIdx >= 0;
+        ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
+        : offset + pageRawRows.length;
+      totalRowsEstimated = true;
     } else {
-      totalRows = where ? offset + filteredRawRows.length : tableInfo.estimatedRows;
+      totalRows = where ? offset + pageRawRows.length : tableInfo.estimatedRows;
       totalRowsEstimated = true;
       try {
         const [cntRows] = await pool.query<mysql.RowDataPacket[]>({
@@ -1043,7 +1078,7 @@ export class MysqlEngine {
     }
 
     const timeMs = Math.round(performance.now() - start);
-    const arrayRows = filteredRawRows.map((r) => r.map(sanitizeCellValue));
+    const arrayRows = pageRawRows.map((r) => r.map(sanitizeCellValue));
 
     return {
       columns: extractColumns(fields),

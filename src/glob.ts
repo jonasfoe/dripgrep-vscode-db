@@ -9,9 +9,11 @@ import type {
 export type ColumnValueKind =
   | "int"
   | "float"
+  | "decimal"
   | "bool"
   | "string"
   | "date"
+  | "time"
   | "uuid"
   | "binary"
   | "other";
@@ -36,7 +38,12 @@ export function parseDripDbUri(
   if (!match) return null;
   const dialect = match[1].toLowerCase();
   if (dialect !== "mysql" && dialect !== "postgres") return null;
-  const id = decodeURIComponent(match[2]);
+  let id: string;
+  try {
+    id = decodeURIComponent(match[2]);
+  } catch {
+    return null;
+  }
   if (!id) return null;
   return { dialect, id };
 }
@@ -50,9 +57,9 @@ export function quotePostgresIdent(name: string): string {
 }
 
 export function quotePostgresTable(schema: string, table: string): string {
-  return schema === "public"
-    ? quotePostgresIdent(table)
-    : `${quotePostgresIdent(schema)}.${quotePostgresIdent(table)}`;
+  return schema
+    ? `${quotePostgresIdent(schema)}.${quotePostgresIdent(table)}`
+    : quotePostgresIdent(table);
 }
 
 export function escapeRegex(text: string): string {
@@ -134,8 +141,7 @@ export function columnAllowed(
   allowedColumns: readonly string[]
 ): boolean {
   if (allowedColumns.length === 0) return true;
-  const lower = columnName.toLowerCase();
-  return allowedColumns.some((c) => c.toLowerCase() === lower);
+  return allowedColumns.some((c) => matchesGlob(columnName, c, false));
 }
 
 export function classifyMysqlType(
@@ -155,17 +161,15 @@ export function classifyMysqlType(
     dt === "int" ||
     dt === "integer" ||
     dt === "bigint" ||
-    dt === "bit"
+    dt === "bit" ||
+    dt === "year"
   ) {
     return "int";
   }
-  if (
-    dt === "float" ||
-    dt === "double" ||
-    dt === "decimal" ||
-    dt === "numeric" ||
-    dt === "real"
-  ) {
+  if (dt === "decimal" || dt === "numeric") {
+    return "decimal";
+  }
+  if (dt === "float" || dt === "double" || dt === "real") {
     return "float";
   }
   if (
@@ -181,13 +185,10 @@ export function classifyMysqlType(
   ) {
     return "string";
   }
-  if (
-    dt === "date" ||
-    dt === "datetime" ||
-    dt === "timestamp" ||
-    dt === "time" ||
-    dt === "year"
-  ) {
+  if (dt === "time") {
+    return "time";
+  }
+  if (dt === "date" || dt === "datetime" || dt === "timestamp") {
     return "date";
   }
   if (
@@ -226,16 +227,24 @@ export function classifyPostgresType(
     return "int";
   }
   if (
-    dt === "real" ||
-    dt === "double precision" ||
     dt === "numeric" ||
     dt === "decimal" ||
-    dt === "money" ||
-    udt === "float4" ||
-    udt === "float8" ||
+    dt.startsWith("numeric(") ||
+    dt.startsWith("decimal(") ||
     udt === "numeric"
   ) {
+    return "decimal";
+  }
+  if (
+    dt === "real" ||
+    dt === "double precision" ||
+    udt === "float4" ||
+    udt === "float8"
+  ) {
     return "float";
+  }
+  if (dt === "money" || udt === "money") {
+    return "string";
   }
   if (dt === "uuid" || udt === "uuid") {
     return "uuid";
@@ -246,12 +255,24 @@ export function classifyPostgresType(
   if (
     dt === "date" ||
     dt.startsWith("timestamp") ||
-    dt.startsWith("time")
+    udt === "date" ||
+    udt === "timestamp" ||
+    udt === "timestamptz"
   ) {
     return "date";
   }
   if (
-    dt === "character varying" ||
+    dt === "time" ||
+    dt.startsWith("time ") ||
+    dt.startsWith("time(") ||
+    udt === "time" ||
+    udt === "timetz"
+  ) {
+    return "time";
+  }
+  if (
+    dt.startsWith("character varying") ||
+    dt.startsWith("character(") ||
     dt === "character" ||
     dt === "text" ||
     dt === "json" ||
@@ -262,7 +283,9 @@ export function classifyPostgresType(
     udt === "bpchar" ||
     udt === "text" ||
     udt === "citext" ||
-    udt === "name"
+    udt === "name" ||
+    udt === "json" ||
+    udt === "jsonb"
   ) {
     return "string";
   }
@@ -291,6 +314,34 @@ export function globToSqlLike(glob: string): string {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+const ISO_TIME_RE =
+  /^(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
+
+function isValidIsoDateOrDatetime(value: string): boolean {
+  const m = ISO_DATE_RE.exec(value);
+  if (!m) return false;
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (m[4] !== undefined) {
+    const hour = Number(m[4]);
+    const min = Number(m[5]);
+    const sec = m[6] !== undefined ? Number(m[6]) : 0;
+    if (hour > 23 || min > 59 || sec > 59) return false;
+  }
+  return true;
+}
+
+function isValidIsoTime(value: string): boolean {
+  const m = ISO_TIME_RE.exec(value);
+  if (!m) return false;
+  const hour = Number(m[1]);
+  const min = Number(m[2]);
+  const sec = m[3] !== undefined ? Number(m[3]) : 0;
+  return hour <= 23 && min <= 59 && sec <= 59;
+}
 
 export function buildWherePredicate(
   rawValue: string,
@@ -321,6 +372,13 @@ export function buildWherePredicate(
     return { skip: false, op: "=", param: num, isString: false };
   }
 
+  if (colKind === "decimal") {
+    if (hasGlob || !/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      return { skip: true };
+    }
+    return { skip: false, op: "=", param: trimmed, isString: false };
+  }
+
   if (colKind === "float") {
     if (hasGlob || !/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       return { skip: true };
@@ -330,6 +388,36 @@ export function buildWherePredicate(
       return { skip: true };
     }
     return { skip: false, op: "=", param: num, isString: false };
+  }
+
+  if (colKind === "date") {
+    if (hasGlob) {
+      return {
+        skip: false,
+        op: "LIKE",
+        param: globToSqlLike(rawValue),
+        isString: true,
+      };
+    }
+    if (!isValidIsoDateOrDatetime(trimmed)) {
+      return { skip: true };
+    }
+    return { skip: false, op: "=", param: trimmed, isString: false };
+  }
+
+  if (colKind === "time") {
+    if (hasGlob) {
+      return {
+        skip: false,
+        op: "LIKE",
+        param: globToSqlLike(rawValue),
+        isString: true,
+      };
+    }
+    if (!isValidIsoTime(trimmed)) {
+      return { skip: true };
+    }
+    return { skip: false, op: "=", param: trimmed, isString: false };
   }
 
   if (colKind === "bool") {
@@ -378,13 +466,16 @@ export function findUtf8Spans(
   text: string,
   pattern: string,
   useRegex: boolean,
-  matchCase: boolean
+  matchCase: boolean,
+  matchWholeWord = false
 ): MatchSpan[] {
   if (!pattern) return [];
   const flags = matchCase ? "g" : "gi";
+  const body = useRegex ? pattern : escapeRegex(pattern);
+  const source = matchWholeWord ? `\\b(?:${body})\\b` : body;
   let re: RegExp;
   try {
-    re = new RegExp(useRegex ? pattern : escapeRegex(pattern), flags);
+    re = new RegExp(source, flags);
   } catch {
     return [];
   }
@@ -448,7 +539,8 @@ export function collectCatalogPatternMatches(
         table.name,
         query.pattern,
         query.useRegex,
-        query.matchCase
+        query.matchCase,
+        Boolean(query.matchWholeWord)
       );
       if (tableSpans.length > 0) {
         events.push({
@@ -489,7 +581,8 @@ export function collectCatalogPatternMatches(
         col.column,
         query.pattern,
         query.useRegex,
-        query.matchCase
+        query.matchCase,
+        Boolean(query.matchWholeWord)
       );
       if (colSpans.length > 0) {
         events.push({

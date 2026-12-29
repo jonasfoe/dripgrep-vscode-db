@@ -137,6 +137,7 @@ export interface DataSearchSourceQuery {
   whereColumn?: string;
   whereValue?: string;
   matchCase: boolean;
+  matchWholeWord?: boolean;
   useRegex: boolean;
   scope: "all" | "schema" | "values" | "metadata";
   columns: string[];

@@ -665,3 +665,175 @@ test("MysqlEngine pushes case-sensitive filtering into SQL for exact pagination 
   assert.equal(engine.pools.has("drop"), false);
   assert.equal(engine.catalogs.has("drop"), false);
 });
+
+test("MysqlEngine loadCatalog deduplicates concurrent calls, cancels+destroys on timeout, and bounds pool acquire", async () => {
+  const engine = new MysqlEngine();
+  const params = {
+    id: "timeout-my",
+    name: "Timeout MySQL",
+    dialect: "mysql",
+    host: "127.0.0.1",
+    port: 3306,
+    database: "app",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  // 1. Deduplicate concurrent loadCatalog calls onto 1 checked-out connection
+  let getConnCalls = 0;
+  let releaseCalls = 0;
+  let destroyCalls = 0;
+  const fakePool = {
+    async getConnection() {
+      getConnCalls += 1;
+      return {
+        threadId: 77,
+        async query(sql) {
+          await new Promise((r) => setTimeout(r, 25));
+          const q = typeof sql === "string" ? sql : sql.sql;
+          if (q.includes("VERSION()")) return [[{ ver: "8.4.3" }], []];
+          if (q.includes("INFORMATION_SCHEMA.TABLES")) {
+            return [[{ tableName: "orders", estRows: 42 }], []];
+          }
+          if (q.includes("INFORMATION_SCHEMA.COLUMNS")) {
+            return [[{ tableName: "orders", colName: "id", dataType: "int", columnType: "int", ordPos: 1 }], []];
+          }
+          return [[{ tableName: "orders", colName: "id" }], []];
+        },
+        release() {
+          releaseCalls += 1;
+        },
+        destroy() {
+          destroyCalls += 1;
+        },
+      };
+    },
+    async query() {
+      return [[], []];
+    },
+  };
+  engine.getPool = () => fakePool;
+
+  const [catA, catB] = await Promise.all([
+    engine.loadCatalog(params, false, { connectTimeoutMs: 500, catalogTimeoutMs: 1000 }),
+    engine.loadCatalog(params, false, { connectTimeoutMs: 500, catalogTimeoutMs: 1000 }),
+  ]);
+  assert.equal(getConnCalls, 1);
+  assert.equal(releaseCalls, 1);
+  assert.equal(destroyCalls, 0);
+  assert.equal(catA.tables[0].name, "orders");
+  assert.equal(catB.tables[0].name, "orders");
+
+  // 2. Hung loadCatalog times out, sends KILL QUERY, and destroys (never releases) the connection
+  engine.invalidateCatalog(params.id);
+  const killedSql = [];
+  releaseCalls = 0;
+  destroyCalls = 0;
+  engine.getPool = () => ({
+    async getConnection() {
+      return {
+        threadId: 88,
+        query() {
+          return new Promise(() => {});
+        },
+        release() {
+          releaseCalls += 1;
+        },
+        destroy() {
+          destroyCalls += 1;
+        },
+      };
+    },
+    async query(sql) {
+      killedSql.push(sql);
+      return [[], []];
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      engine.loadCatalog(params, true, {
+        connectTimeoutMs: 500,
+        catalogTimeoutMs: 500,
+      }),
+    /Query timed out after 500 ms \(MySQL\/MariaDB\).*dripgrepDb\.catalogTimeoutMs/
+  );
+  assert.deepEqual(killedSql, ["KILL QUERY 88"]);
+  assert.equal(destroyCalls, 1);
+  assert.equal(releaseCalls, 0);
+
+  // 3. Exhausted pool rejects promptly on connectTimeoutMs and releases late-arriving connection
+  let lateReleased = false;
+  let resolveLate;
+  engine.getPool = () => ({
+    getConnection() {
+      return new Promise((resolve) => {
+        resolveLate = resolve;
+      });
+    },
+    async query() {
+      return [[], []];
+    },
+  });
+  await assert.rejects(
+    () =>
+      engine.loadCatalog(params, true, {
+        connectTimeoutMs: 120,
+        catalogTimeoutMs: 500,
+      }),
+    /Timed out after 120 ms while acquiring pooled connection.*dripgrepDb\.connectTimeoutMs/
+  );
+  resolveLate({
+    release() {
+      lateReleased = true;
+    },
+    destroy() {},
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lateReleased, true);
+
+  // 4. runReadOnlyQuery destroys a timed-out connection without hanging on ROLLBACK
+  let rbCalled = false;
+  let roDestroyed = false;
+  let roReleased = false;
+  engine.getPool = () => ({
+    async getConnection() {
+      return {
+        threadId: 99,
+        query(arg) {
+          const q = typeof arg === "string" ? arg : arg.sql;
+          if (q === "ROLLBACK") {
+            rbCalled = true;
+            return new Promise(() => {});
+          }
+          if (q === "SELECT 1") {
+            return new Promise(() => {});
+          }
+          return Promise.resolve([[{ ver: "8.4.3" }], []]);
+        },
+        release() {
+          roReleased = true;
+        },
+        destroy() {
+          roDestroyed = true;
+        },
+      };
+    },
+    async query() {
+      return [[], []];
+    },
+  });
+
+  const started = Date.now();
+  await assert.rejects(
+    () => engine.runReadOnlyQuery(params, "SELECT 1", 500, { connectTimeoutMs: 500 }),
+    /Query timed out after 1000 ms \(MySQL\/MariaDB\)/
+  );
+  assert.ok(Date.now() - started < 3500, "runReadOnlyQuery must not hang on ROLLBACK");
+  assert.equal(rbCalled, false);
+  assert.equal(roDestroyed, true);
+  assert.equal(roReleased, false);
+});

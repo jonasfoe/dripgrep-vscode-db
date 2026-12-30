@@ -9,7 +9,13 @@ import {
 } from "./credentialHandoff";
 import { openInDripView } from "./dripViewDeepLink";
 import { formatDripDbUri, parseDripDbUri } from "./glob";
-import { MysqlEngine, type SearchEngineOptions } from "./mysqlEngine";
+import {
+  DEFAULT_CATALOG_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
+  MysqlEngine,
+  type SearchEngineOptions,
+} from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
 import { probeServerCertificate } from "./tls";
 import type {
@@ -23,12 +29,36 @@ import type {
   SslMode,
 } from "./types";
 
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
 function getEngineOptions(): SearchEngineOptions {
   const cfg = vscode.workspace.getConfiguration("dripgrepDb");
   const globalOrDefault = <T>(key: string, fallback: T): T =>
     cfg.inspect<T>(key)?.globalValue ?? fallback;
   return {
-    queryTimeoutMs: globalOrDefault<number>("queryTimeoutMs", 5000),
+    connectTimeoutMs: clampNumber(
+      globalOrDefault<number>("connectTimeoutMs", DEFAULT_CONNECT_TIMEOUT_MS),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      1000,
+      60000
+    ),
+    catalogTimeoutMs: clampNumber(
+      globalOrDefault<number>("catalogTimeoutMs", DEFAULT_CATALOG_TIMEOUT_MS),
+      DEFAULT_CATALOG_TIMEOUT_MS,
+      1000,
+      120000
+    ),
+    queryTimeoutMs: clampNumber(
+      globalOrDefault<number>("queryTimeoutMs", DEFAULT_QUERY_TIMEOUT_MS),
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      300000
+    ),
     indexedColumnsOnly: globalOrDefault<boolean>("indexedColumnsOnly", false),
     maxUnindexedTableRows: globalOrDefault<number>("maxUnindexedTableRows", 500000),
     maxMatchesPerTable: globalOrDefault<number>("maxMatchesPerTable", 100),
@@ -110,7 +140,7 @@ async function promptTlsModeAndPin(opts: {
           dialect: opts.dialect,
           host: opts.host,
           port: opts.port,
-          timeoutMs: 5000,
+          timeoutMs: getEngineOptions().connectTimeoutMs,
         })
     );
   } catch (err: unknown) {
@@ -340,7 +370,7 @@ async function promptAddConnection(
         location: vscode.ProgressLocation.Notification,
         title: `Testing ${label} connection to ${meta.host}:${meta.port}/${meta.database}...`,
       },
-      () => eng.testConnection(params)
+      () => eng.testConnection(params, getEngineOptions())
     );
     await store.save(meta, password);
     void vscode.window.showInformationMessage(
@@ -531,7 +561,7 @@ async function promptEditConnection(
         location: vscode.ProgressLocation.Notification,
         title: `Testing ${label} connection to ${updatedMeta.host}:${updatedMeta.port}/${updatedMeta.database}...`,
       },
-      () => eng.testConnection(testParams)
+      () => eng.testConnection(testParams, getEngineOptions())
     );
     await eng.closePool(conn.id);
     await store.save(updatedMeta);
@@ -580,7 +610,7 @@ async function promptRotatePassword(
         location: vscode.ProgressLocation.Notification,
         title: `Testing new password for ${conn.name}...`,
       },
-      () => eng.testConnection(testParams)
+      () => eng.testConnection(testParams, getEngineOptions())
     );
     await eng.closePool(conn.id);
     await store.save(conn, newPassword);
@@ -613,7 +643,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const treeProvider = new ConnectionsTreeProvider(
     store,
     mysqlEngine,
-    postgresEngine
+    postgresEngine,
+    () => getEngineOptions()
   );
   void store
     .ready()
@@ -729,7 +760,10 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
           const refreshedParams = await store.getWithSecret(conn.id);
           if (refreshedParams) {
             try {
-              const res = await eng.testConnection(refreshedParams);
+              const res = await eng.testConnection(
+                refreshedParams,
+                getEngineOptions()
+              );
               void vscode.window.showInformationMessage(
                 `${conn.name}: TLS updated (${dialectLabel(refreshedParams.dialect)} ${res.version}, ${res.tableCount} tables).`
               );
@@ -826,7 +860,13 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       if (!params) return;
       const eng = engineFor(params.dialect, mysqlEngine, postgresEngine);
       try {
-        const res = await eng.testConnection(params);
+        const res = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Testing ${dialectLabel(params.dialect)} connection to ${conn.name}...`,
+          },
+          () => eng.testConnection(params, getEngineOptions())
+        );
         void vscode.window.showInformationMessage(
           `${conn.name}: OK (${dialectLabel(params.dialect)} ${res.version}, ${res.tableCount} tables).`
         );
@@ -841,13 +881,12 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.refreshSchema",
     async (node?: DbTreeNode) => {
       if (node && "conn" in node) {
-        engineFor(node.conn.dialect, mysqlEngine, postgresEngine).invalidateCatalog(
+        await engineFor(node.conn.dialect, mysqlEngine, postgresEngine).closePool(
           node.conn.id
         );
         treeProvider.refresh(node.kind === "connection" ? node : undefined);
       } else {
-        mysqlEngine.invalidateCatalog();
-        postgresEngine.invalidateCatalog();
+        await Promise.all([mysqlEngine.disposeAll(), postgresEngine.disposeAll()]);
         treeProvider.refresh();
       }
     }
@@ -971,7 +1010,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       const params = await store.getWithSecret(parsed.id);
       if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
       return engineFor(params.dialect, mysqlEngine, postgresEngine).getSchema(
-        params
+        params,
+        getEngineOptions()
       );
     },
 
@@ -993,7 +1033,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         sortCol,
         sortDir,
         opts.queryTimeoutMs,
-        where
+        where,
+        opts
       );
     },
 
@@ -1007,7 +1048,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         params.dialect,
         mysqlEngine,
         postgresEngine
-      ).describeTable(params, table, opts.queryTimeoutMs);
+      ).describeTable(params, table, opts.queryTimeoutMs, opts);
     },
 
     async countTableRows(uri, table) {
@@ -1020,7 +1061,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         params.dialect,
         mysqlEngine,
         postgresEngine
-      ).countTableRows(params, table, opts.queryTimeoutMs);
+      ).countTableRows(params, table, opts.queryTimeoutMs, opts);
     },
 
     async runReadOnlyQuery(uri, sql) {
@@ -1033,7 +1074,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         params.dialect,
         mysqlEngine,
         postgresEngine
-      ).runReadOnlyQuery(params, sql, opts.queryTimeoutMs);
+      ).runReadOnlyQuery(params, sql, opts.queryTimeoutMs, opts);
     },
   };
 

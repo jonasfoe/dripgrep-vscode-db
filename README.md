@@ -71,7 +71,9 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 
 ## Settings
 
-- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` (MySQL) / `max_statement_time` (MariaDB) / `statement_timeout` (PostgreSQL) timeout in ms.
+- `dripgrepDb.connectTimeoutMs` (default `10000`) — Connection, TLS probe, and pool-acquire timeout in ms (`1000`–`60000`).
+- `dripgrepDb.catalogTimeoutMs` (default `15000`) — Timeout in ms for loading database schema catalogs and connection-test metadata (`1000`–`120000`).
+- `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` (MySQL) / `max_statement_time` (MariaDB) / `statement_timeout` (PostgreSQL) and client-side cancel timeout in ms (`500`–`300000`).
 - `dripgrepDb.indexedColumnsOnly` (default `false`) — Skip unindexed columns in `Col : Value` searches.
 - `dripgrepDb.maxUnindexedTableRows` (default `500000`) — Skip unindexed columns on large tables (`0` disables).
 - `dripgrepDb.maxMatchesPerTable` (default `100`) — Max rows returned per table/column query.

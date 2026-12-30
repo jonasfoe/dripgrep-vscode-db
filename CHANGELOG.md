@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Connection & catalog timeout settings:** Added `dripgrepDb.connectTimeoutMs` (default `10000` ms) and `dripgrepDb.catalogTimeoutMs` (default `15000` ms) to bound connection handshakes, TLS probes, pool checkouts, and Explorer/schema catalog loads independently of `dripgrepDb.queryTimeoutMs`.
+
+### Fixed
+- **Prevented permanently stalled MySQL & PostgreSQL pools:** Added client-side cancel-and-destroy timeouts (`KILL QUERY` / `pg_cancel_backend` + socket teardown), bounded `ROLLBACK` cleanup, idle connection eviction (`maxIdle` / `idleTimeout`), TCP keepalive, single-connection deduplicated catalog loading, and pool-reset recovery when clicking **Refresh Schema**.
+- **Test Connection progress indicator:** Wrapped the **DripDB: Test Connection** command in a progress notification with bounded metadata timeouts.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

@@ -164,11 +164,28 @@
     "configuration": {
       "title": "DripDB",
       "properties": {
+        "dripgrepDb.connectTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "default": 10000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Connection, TLS probe, and pool-acquire timeout in milliseconds for live database connections."
+        },
+        "dripgrepDb.catalogTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 120000,
+          "description": "Timeout in milliseconds for loading database schema catalogs (Explorer tree expansion, DripView schema load, and connection test metadata queries)."
+        },
         "dripgrepDb.queryTimeoutMs": {
           "type": "number",
           "scope": "application",
           "default": 5000,
           "minimum": 500,
+          "maximum": 300000,
           "description": "Statement execution timeout in milliseconds for live database queries (MySQL MAX_EXECUTION_TIME / PostgreSQL statement_timeout)."
         },
         "dripgrepDb.indexedColumnsOnly": {

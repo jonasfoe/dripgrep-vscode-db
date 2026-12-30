@@ -351,15 +351,45 @@ test("PostgresEngine loads materialized view columns via pg_attribute and prunes
         async query(arg) {
           const text = typeof arg === "string" ? arg : arg.text;
           issuedSql.push(text);
+          if (text.includes("pg_index")) {
+            return { rows: [], fields: [] };
+          }
           if (text.includes("pg_attribute")) {
+            if (typeof arg === "object" && arg.rowMode === "array") {
+              return {
+                rows: [["total_amount", "numeric(18,4)", "YES", null]],
+                fields: [
+                  { name: "column_name", dataTypeID: 25 },
+                  { name: "data_type", dataTypeID: 25 },
+                  { name: "is_nullable", dataTypeID: 25 },
+                  { name: "column_default", dataTypeID: 25 },
+                ],
+              };
+            }
             return {
-              rows: [["total_amount", "numeric(18,4)", "YES", null]],
-              fields: [
-                { name: "column_name", dataTypeID: 25 },
-                { name: "data_type", dataTypeID: 25 },
-                { name: "is_nullable", dataTypeID: 25 },
-                { name: "column_default", dataTypeID: 25 },
+              rows: [
+                {
+                  schema_name: "public",
+                  table_name: "daily_mv",
+                  column_name: "total_amount",
+                  data_type: "numeric(18,4)",
+                  udt_name: "numeric",
+                  ordinal_position: 1,
+                },
               ],
+              fields: [],
+            };
+          }
+          if (text.includes("pg_class")) {
+            return {
+              rows: [
+                {
+                  schema_name: "public",
+                  table_name: "daily_mv",
+                  est_rows: "50",
+                },
+              ],
+              fields: [],
             };
           }
           return { rows: [], fields: [] };
@@ -392,4 +422,159 @@ test("PostgresEngine loads materialized view columns via pg_attribute and prunes
   assert.equal(closedDrop, true);
   assert.equal(engine.pools.has("keep"), true);
   assert.equal(engine.pools.has("drop"), false);
+});
+
+test("PostgresEngine loadCatalog deduplicates concurrent calls, cancels+destroys on timeout, and skips ROLLBACK when tainted", async () => {
+  const engine = new PostgresEngine();
+  const params = {
+    id: "timeout-pg",
+    name: "Timeout PG",
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "prod",
+    user: "ro",
+    password: "pw",
+    ssl: "disable",
+    defaultEnabled: true,
+    readOnly: true,
+  };
+
+  // 1. Concurrent loadCatalog deduplication onto 1 client
+  let connectCalls = 0;
+  let releaseArgs = [];
+  engine.getPool = () => ({
+    async connect() {
+      connectCalls += 1;
+      return {
+        processID: 4321,
+        async query(sql) {
+          await new Promise((r) => setTimeout(r, 20));
+          const text = typeof sql === "string" ? sql : sql.text;
+          if (text.includes("pg_class") && !text.includes("pg_attribute") && !text.includes("pg_index")) {
+            return { rows: [{ schema_name: "public", table_name: "items", est_rows: "12" }] };
+          }
+          if (text.includes("pg_attribute")) {
+            return {
+              rows: [
+                {
+                  schema_name: "public",
+                  table_name: "items",
+                  column_name: "id",
+                  data_type: "integer",
+                  udt_name: "int4",
+                  ordinal_position: 1,
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        release(destroy) {
+          releaseArgs.push(destroy);
+        },
+      };
+    },
+    async query() {
+      return { rows: [] };
+    },
+  });
+
+  const [catA, catB] = await Promise.all([
+    engine.loadCatalog(params, false, { connectTimeoutMs: 500, catalogTimeoutMs: 1000 }),
+    engine.loadCatalog(params, false, { connectTimeoutMs: 500, catalogTimeoutMs: 1000 }),
+  ]);
+  assert.equal(connectCalls, 1);
+  assert.deepEqual(releaseArgs, [undefined]);
+  assert.equal(catA.tables[0].name, "items");
+  assert.equal(catB.tables[0].name, "items");
+
+  // 2. Hung loadCatalog times out, sends pg_cancel_backend, calls release(true), and skips ROLLBACK
+  const cancelCalls = [];
+  releaseArgs = [];
+  let rollbackCalled = false;
+  engine.getPool = () => ({
+    async connect() {
+      return {
+        processID: 5555,
+        query(sql) {
+          const text = typeof sql === "string" ? sql : sql.text;
+          if (text === "ROLLBACK") {
+            rollbackCalled = true;
+            return new Promise(() => {});
+          }
+          if (text.includes("pg_class")) {
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ rows: [] });
+        },
+        release(destroy) {
+          releaseArgs.push(destroy);
+        },
+      };
+    },
+    async query(sql, values) {
+      cancelCalls.push({ sql, values });
+      return { rows: [] };
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      engine.loadCatalog(params, true, {
+        connectTimeoutMs: 500,
+        catalogTimeoutMs: 500,
+      }),
+    /Query timed out after 1000 ms \(PostgreSQL\).*dripgrepDb\.catalogTimeoutMs/
+  );
+  assert.deepEqual(cancelCalls, [
+    { sql: "SELECT pg_cancel_backend($1)", values: [5555] },
+  ]);
+  assert.equal(rollbackCalled, false);
+  assert.deepEqual(releaseArgs, [true]);
+
+  // 3. Hung runReadOnlyQuery cancels, destroys client, and does not hang on ROLLBACK
+  cancelCalls.length = 0;
+  releaseArgs = [];
+  rollbackCalled = false;
+  engine.getPool = () => ({
+    async connect() {
+      return {
+        processID: 6666,
+        query(arg) {
+          const text = typeof arg === "string" ? arg : arg.text;
+          if (text === "ROLLBACK") {
+            rollbackCalled = true;
+            return new Promise(() => {});
+          }
+          if (text === "SELECT 1") {
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ rows: [], fields: [] });
+        },
+        release(destroy) {
+          releaseArgs.push(destroy);
+        },
+      };
+    },
+    async query(sql, values) {
+      cancelCalls.push({ sql, values });
+      return { rows: [] };
+    },
+  });
+
+  const started = Date.now();
+  await assert.rejects(
+    () =>
+      engine.runReadOnlyQuery(params, "SELECT 1", 500, {
+        connectTimeoutMs: 500,
+      }),
+    /Query timed out after 1000 ms \(PostgreSQL\)/
+  );
+  assert.ok(Date.now() - started < 3500, "runReadOnlyQuery must not hang on ROLLBACK");
+  assert.deepEqual(cancelCalls, [
+    { sql: "SELECT pg_cancel_backend($1)", values: [6666] },
+  ]);
+  assert.equal(rollbackCalled, false);
+  assert.deepEqual(releaseArgs, [true]);
 });

@@ -1,4 +1,4 @@
-import { Pool, Client, types as pgTypes, type FieldDef } from "pg";
+import { Pool, Client, types as pgTypes, type FieldDef, type PoolClient } from "pg";
 import {
   buildWherePredicate,
   classifyPostgresType,
@@ -11,7 +11,22 @@ import {
   quotePostgresTable,
   type ColumnValueKind,
 } from "./glob";
-import { isReadOnlySql, type SearchEngineOptions, type TestConnectionResult } from "./mysqlEngine";
+import {
+  DEFAULT_CATALOG_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
+  isReadOnlySql,
+  type EngineTimeoutOptions,
+  type SearchEngineOptions,
+  type TestConnectionResult,
+} from "./mysqlEngine";
+import {
+  acquireWithTimeout,
+  formatConnectTimeoutError,
+  raceWithCancelGrace,
+  runWithBoundedEnd,
+  runWithBoundedRollback,
+} from "./timeout";
 import type {
   CatalogColumn,
   CatalogInfo,
@@ -29,6 +44,7 @@ import { buildPostgresTlsConfig } from "./tls";
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const QUERY_CONCURRENCY = 3;
 const EXACT_COUNT_MAX_ESTIMATE = 50_000;
+const CANCEL_QUERY_TIMEOUT_MS = 1_500;
 
 const PRESERVE_TEXT_OIDS = new Set([
   1082, // date
@@ -73,7 +89,10 @@ interface PoolEntry {
   pool: Pool;
 }
 
-function connectionSignature(params: DbConnectionParams): string {
+function connectionSignature(
+  params: DbConnectionParams,
+  connectTimeoutMs: number
+): string {
   return JSON.stringify([
     params.host,
     params.port,
@@ -82,6 +101,7 @@ function connectionSignature(params: DbConnectionParams): string {
     params.password,
     params.ssl,
     params.sslCertFingerprint256 ?? "",
+    connectTimeoutMs,
   ]);
 }
 
@@ -213,9 +233,14 @@ function buildPgWhereQuery(
 export class PostgresEngine {
   private readonly pools = new Map<string, PoolEntry>();
   private readonly catalogs = new Map<string, CatalogInfo>();
+  private readonly inFlightCatalogs = new Map<string, Promise<CatalogInfo>>();
 
-  private getPool(params: DbConnectionParams): Pool {
-    const sig = connectionSignature(params);
+  private getPool(
+    params: DbConnectionParams,
+    connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
+  ): Pool {
+    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    const sig = connectionSignature(params, safeConnectMs);
     const existing = this.pools.get(params.id);
     if (existing && existing.signature === sig) {
       return existing.pool;
@@ -224,6 +249,7 @@ export class PostgresEngine {
       void existing.pool.end().catch(() => {});
       this.pools.delete(params.id);
       this.catalogs.delete(params.id);
+      this.inFlightCatalogs.delete(params.id);
     }
 
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
@@ -234,8 +260,11 @@ export class PostgresEngine {
       user: params.user,
       password: params.password,
       ...pgTls,
-      connectionTimeoutMillis: 5000,
-      max: 4,
+      connectionTimeoutMillis: safeConnectMs,
+      idleTimeoutMillis: 30_000,
+      max: 5,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 15_000,
       options: "-c default_transaction_read_only=on",
       types: CUSTOM_PG_TYPES,
     });
@@ -246,16 +275,113 @@ export class PostgresEngine {
     return pool;
   }
 
+  private makeGuardedRelease(client: PoolClient): (destroy?: boolean | Error) => void {
+    let released = false;
+    return (destroy?: boolean | Error) => {
+      if (released) return;
+      released = true;
+      try {
+        if (destroy instanceof Error) {
+          client.release(destroy);
+        } else {
+          client.release(destroy ? true : undefined);
+        }
+      } catch {
+        // ignore release failures
+      }
+    };
+  }
+
+  private getBackendPid(client: PoolClient): number | undefined {
+    const pid = (client as unknown as { processID?: number | null }).processID;
+    return typeof pid === "number" && pid > 0 ? pid : undefined;
+  }
+
+  private async cancelBackend(
+    pool: Pool,
+    pid: number | undefined
+  ): Promise<boolean> {
+    if (!pid || typeof (pool as { query?: unknown }).query !== "function") {
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const cancelPromise = pool.query("SELECT pg_cancel_backend($1)", [pid]);
+      cancelPromise.catch(() => {});
+      await Promise.race([
+        cancelPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("pg_cancel_backend timed out")),
+            CANCEL_QUERY_TIMEOUT_MS
+          );
+          timer.unref?.();
+        }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private acquireClient(
+    pool: Pool,
+    connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
+  ): Promise<PoolClient> {
+    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    return acquireWithTimeout(
+      () => pool.connect(),
+      safeConnectMs,
+      (client) => {
+        try {
+          client.release();
+        } catch {
+          // ignore late release errors
+        }
+      },
+      () =>
+        formatConnectTimeoutError(
+          safeConnectMs,
+          "postgres",
+          "acquiring pooled connection"
+        )
+    );
+  }
+
+  private runWithPgTimeout<T>(
+    pool: Pool,
+    client: PoolClient,
+    release: (destroy?: boolean) => void,
+    fn: () => Promise<T>,
+    timeoutMs: number,
+    settingName = "dripgrepDb.queryTimeoutMs"
+  ): Promise<T> {
+    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs));
+    return raceWithCancelGrace({
+      fn,
+      timeoutMs: safeTimeoutMs + 500,
+      dialect: "postgres",
+      settingName,
+      requestCancel: () => this.cancelBackend(pool, this.getBackendPid(client)),
+      forceDestroy: () => release(true),
+    });
+  }
+
   public invalidateCatalog(id?: string): void {
     if (id) {
       this.catalogs.delete(id);
+      this.inFlightCatalogs.delete(id);
     } else {
       this.catalogs.clear();
+      this.inFlightCatalogs.clear();
     }
   }
 
   public async closePool(id: string): Promise<void> {
     this.catalogs.delete(id);
+    this.inFlightCatalogs.delete(id);
     const entry = this.pools.get(id);
     if (!entry) return;
     this.pools.delete(id);
@@ -274,19 +400,34 @@ export class PostgresEngine {
         this.catalogs.delete(id);
       }
     }
+    for (const id of this.inFlightCatalogs.keys()) {
+      if (!activeIds.has(id)) {
+        this.inFlightCatalogs.delete(id);
+      }
+    }
     await Promise.all(staleIds.map((id) => this.closePool(id)));
   }
 
   public async disposeAll(): Promise<void> {
     this.catalogs.clear();
+    this.inFlightCatalogs.clear();
     const entries = [...this.pools.values()];
     this.pools.clear();
     await Promise.all(entries.map((e) => e.pool.end().catch(() => {})));
   }
 
   public async testConnection(
-    params: DbConnectionParams
+    params: DbConnectionParams,
+    opts?: EngineTimeoutOptions
   ): Promise<TestConnectionResult> {
+    const connectTimeoutMs = Math.max(
+      100,
+      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+    );
+    const catalogTimeoutMs = Math.max(
+      500,
+      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+    );
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
     const client = new Client({
       host: params.host,
@@ -295,34 +436,58 @@ export class PostgresEngine {
       user: params.user,
       password: params.password,
       ...pgTls,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: connectTimeoutMs,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 15_000,
     });
+    const destroyStream = () => {
+      try {
+        (
+          client as unknown as {
+            connection?: { stream?: { destroy?: () => void } };
+          }
+        ).connection?.stream?.destroy?.();
+      } catch {
+        // ignore destroy errors
+      }
+    };
     await client.connect();
     try {
-      const verRes = await client.query<{ ver: string; db: string }>(
-        "SELECT current_setting('server_version') AS ver, current_database() AS db"
-      );
-      const cntRes = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt
-         FROM pg_class c
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-           AND n.nspname !~ '^pg_toast'`
-      );
-      return {
-        version: String(verRes.rows[0]?.ver ?? "unknown"),
-        database: String(verRes.rows[0]?.db ?? params.database),
-        tableCount: Number(cntRes.rows[0]?.cnt ?? 0),
-      };
+      return await raceWithCancelGrace({
+        fn: async () => {
+          await client.query(`SET statement_timeout = ${catalogTimeoutMs}`);
+          const verRes = await client.query<{ ver: string; db: string }>(
+            "SELECT current_setting('server_version') AS ver, current_database() AS db"
+          );
+          const cntRes = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname !~ '^pg_toast'`
+          );
+          return {
+            version: String(verRes.rows[0]?.ver ?? "unknown"),
+            database: String(verRes.rows[0]?.db ?? params.database),
+            tableCount: Number(cntRes.rows[0]?.cnt ?? 0),
+          };
+        },
+        timeoutMs: catalogTimeoutMs + 500,
+        dialect: "postgres",
+        settingName: "dripgrepDb.catalogTimeoutMs",
+        requestCancel: async () => false,
+        forceDestroy: destroyStream,
+      });
     } finally {
-      await client.end().catch(() => {});
+      await runWithBoundedEnd(() => client.end(), destroyStream);
     }
   }
 
   public async loadCatalog(
     params: DbConnectionParams,
-    forceRefresh = false
+    forceRefresh = false,
+    opts?: EngineTimeoutOptions
   ): Promise<CatalogInfo> {
     const cached = this.catalogs.get(params.id);
     if (
@@ -334,14 +499,47 @@ export class PostgresEngine {
       return cached;
     }
 
-    const pool = this.getPool(params);
-    const [tableRes, colRes, idxRes] = await Promise.all([
-      pool.query<{
-        schema_name: string;
-        table_name: string;
-        est_rows: string;
-      }>(
-        `SELECT n.nspname AS schema_name,
+    if (!forceRefresh) {
+      const existing = this.inFlightCatalogs.get(params.id);
+      if (existing) {
+        return existing;
+      }
+    }
+
+    const connectTimeoutMs = Math.max(
+      100,
+      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+    );
+    const catalogTimeoutMs = Math.max(
+      500,
+      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+    );
+
+    const loadPromise = this.fetchCatalogInternal(
+      params,
+      connectTimeoutMs,
+      catalogTimeoutMs
+    ).finally(() => {
+      if (this.inFlightCatalogs.get(params.id) === loadPromise) {
+        this.inFlightCatalogs.delete(params.id);
+      }
+    });
+
+    if (!forceRefresh) {
+      this.inFlightCatalogs.set(params.id, loadPromise);
+    }
+    return loadPromise;
+  }
+
+  private async fetchCatalogInternal(
+    params: DbConnectionParams,
+    connectTimeoutMs: number,
+    catalogTimeoutMs: number
+  ): Promise<CatalogInfo> {
+    const pool = this.getPool(params, connectTimeoutMs);
+    const safeCatalogMs = Math.max(500, Math.floor(catalogTimeoutMs));
+
+    const tablesSql = `SELECT n.nspname AS schema_name,
                 c.relname AS table_name,
                 GREATEST(c.reltuples::bigint, 0)::text AS est_rows
          FROM pg_class c
@@ -349,17 +547,8 @@ export class PostgresEngine {
          WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
            AND n.nspname NOT IN ('pg_catalog', 'information_schema')
            AND n.nspname !~ '^pg_toast'
-         ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END, n.nspname, c.relname`
-      ),
-      pool.query<{
-        schema_name: string;
-        table_name: string;
-        column_name: string;
-        data_type: string;
-        udt_name: string;
-        ordinal_position: number;
-      }>(
-        `SELECT n.nspname AS schema_name,
+         ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END, n.nspname, c.relname`;
+    const colsSql = `SELECT n.nspname AS schema_name,
                 c.relname AS table_name,
                 a.attname AS column_name,
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
@@ -377,14 +566,8 @@ export class PostgresEngine {
          ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END,
                   n.nspname,
                   c.relname,
-                  a.attnum`
-      ),
-      pool.query<{
-        schema_name: string;
-        table_name: string;
-        column_name: string;
-      }>(
-        `SELECT n.nspname AS schema_name,
+                  a.attnum`;
+    const idxSql = `SELECT n.nspname AS schema_name,
                 c.relname AS table_name,
                 a.attname AS column_name
          FROM pg_index i
@@ -394,9 +577,96 @@ export class PostgresEngine {
          WHERE i.indisvalid
            AND n.nspname NOT IN ('pg_catalog', 'information_schema')
            AND a.attnum > 0
-           AND NOT a.attisdropped`
-      ),
-    ]);
+           AND NOT a.attisdropped`;
+
+    let tableRes: { rows: { schema_name: string; table_name: string; est_rows: string }[] };
+    let colRes: {
+      rows: {
+        schema_name: string;
+        table_name: string;
+        column_name: string;
+        data_type: string;
+        udt_name: string;
+        ordinal_position: number;
+      }[];
+    };
+    let idxRes: { rows: { schema_name: string; table_name: string; column_name: string }[] };
+
+    if (typeof (pool as { connect?: unknown }).connect === "function") {
+      const client = await this.acquireClient(pool, connectTimeoutMs);
+      const release = this.makeGuardedRelease(client);
+      let tainted = false;
+      try {
+        const fetched = await this.runWithPgTimeout(
+          pool,
+          client,
+          release,
+          async () => {
+            await client.query("BEGIN TRANSACTION READ ONLY");
+            await client.query(`SET LOCAL statement_timeout = ${safeCatalogMs}`);
+            const tRes = await client.query<{
+              schema_name: string;
+              table_name: string;
+              est_rows: string;
+            }>(tablesSql);
+            const cRes = await client.query<{
+              schema_name: string;
+              table_name: string;
+              column_name: string;
+              data_type: string;
+              udt_name: string;
+              ordinal_position: number;
+            }>(colsSql);
+            const iRes = await client.query<{
+              schema_name: string;
+              table_name: string;
+              column_name: string;
+            }>(idxSql);
+            return { tRes, cRes, iRes };
+          },
+          safeCatalogMs,
+          "dripgrepDb.catalogTimeoutMs"
+        );
+        tableRes = fetched.tRes;
+        colRes = fetched.cRes;
+        idxRes = fetched.iRes;
+      } catch (err) {
+        tainted = true;
+        throw err;
+      } finally {
+        await runWithBoundedRollback(
+          () => client.query("ROLLBACK"),
+          (err) => release(err instanceof Error ? err : true),
+          () => release(false),
+          tainted
+        );
+      }
+    } else {
+      tableRes = await raceWithCancelGrace({
+        fn: () => pool.query(tablesSql),
+        timeoutMs: safeCatalogMs + 500,
+        dialect: "postgres",
+        settingName: "dripgrepDb.catalogTimeoutMs",
+        requestCancel: async () => false,
+        forceDestroy: () => {},
+      });
+      colRes = await raceWithCancelGrace({
+        fn: () => pool.query(colsSql),
+        timeoutMs: safeCatalogMs + 500,
+        dialect: "postgres",
+        settingName: "dripgrepDb.catalogTimeoutMs",
+        requestCancel: async () => false,
+        forceDestroy: () => {},
+      });
+      idxRes = await raceWithCancelGrace({
+        fn: () => pool.query(idxSql),
+        timeoutMs: safeCatalogMs + 500,
+        dialect: "postgres",
+        settingName: "dripgrepDb.catalogTimeoutMs",
+        requestCancel: async () => false,
+        forceDestroy: () => {},
+      });
+    }
 
     const indexedSet = new Set<string>();
     for (const r of idxRes.rows) {
@@ -495,7 +765,7 @@ export class PostgresEngine {
       if (isCancelled()) return;
 
       if (query.mode === "pattern") {
-        const catalog = await this.loadCatalog(params);
+        const catalog = await this.loadCatalog(params, false, options);
         if (isCancelled()) return;
 
         const res = collectCatalogPatternMatches(
@@ -523,7 +793,7 @@ export class PostgresEngine {
             },
           ]);
         } else if (rawVal !== "") {
-          const catalog = await this.loadCatalog(params);
+          const catalog = await this.loadCatalog(params, false, options);
           if (isCancelled()) return;
 
           const colRegex = globToRegExp(colGlob, false);
@@ -582,7 +852,9 @@ export class PostgresEngine {
             emit(warnings);
           }
 
-          const pool = this.getPool(params);
+          const connectTimeoutMs =
+            options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+          const pool = this.getPool(params, connectTimeoutMs);
           const timeoutMs = Math.max(500, Math.floor(options.queryTimeoutMs));
           const maxTotal = Math.max(1, query.maxMatchesPerSource);
           const perTableLimit = Math.max(1, options.maxMatchesPerTable);
@@ -609,11 +881,23 @@ export class PostgresEngine {
                 rowLimit
               );
 
-              const client = await pool.connect();
+              const client = await this.acquireClient(pool, connectTimeoutMs);
+              const release = this.makeGuardedRelease(client);
+              let tainted = false;
               try {
-                await client.query("BEGIN TRANSACTION READ ONLY");
-                await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
-                const res = await client.query<{ __val: unknown }>(sql, values);
+                const res = await this.runWithPgTimeout(
+                  pool,
+                  client,
+                  release,
+                  async () => {
+                    await client.query("BEGIN TRANSACTION READ ONLY");
+                    await client.query(
+                      `SET LOCAL statement_timeout = ${timeoutMs}`
+                    );
+                    return client.query<{ __val: unknown }>(sql, values);
+                  },
+                  timeoutMs
+                );
                 if (isCancelled()) return;
 
                 rowsScanned += res.rows.length;
@@ -642,6 +926,7 @@ export class PostgresEngine {
                   emit(matchedEvents);
                 }
               } catch (err: unknown) {
+                tainted = true;
                 const msg = err instanceof Error ? err.message : String(err);
                 if (!isCancelled()) {
                   emit([
@@ -653,13 +938,12 @@ export class PostgresEngine {
                   ]);
                 }
               } finally {
-                let rollbackErr: Error | undefined;
-                try {
-                  await client.query("ROLLBACK");
-                } catch (e) {
-                  rollbackErr = e instanceof Error ? e : new Error(String(e));
-                }
-                client.release(rollbackErr);
+                await runWithBoundedRollback(
+                  () => client.query("ROLLBACK"),
+                  (err) => release(err instanceof Error ? err : true),
+                  () => release(false),
+                  tainted
+                );
               }
             }
           };
@@ -692,8 +976,11 @@ export class PostgresEngine {
     }
   }
 
-  public async getSchema(params: DbConnectionParams): Promise<RemoteSchemaInfo> {
-    const catalog = await this.loadCatalog(params);
+  public async getSchema(
+    params: DbConnectionParams,
+    opts?: EngineTimeoutOptions
+  ): Promise<RemoteSchemaInfo> {
+    const catalog = await this.loadCatalog(params, false, opts);
     return {
       tables: catalog.tables.map((t) => ({
         name: t.name,
@@ -714,10 +1001,11 @@ export class PostgresEngine {
     pageSize: number,
     sortCol?: string,
     sortDir?: "ASC" | "DESC",
-    timeoutMs = 5000,
-    where?: RemoteWhereFilter
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    where?: RemoteWhereFilter,
+    opts?: EngineTimeoutOptions
   ): Promise<RemoteQueryResult> {
-    const catalog = await this.loadCatalog(params);
+    const catalog = await this.loadCatalog(params, false, opts);
     const tableInfo = catalog.tables.find((t) => t.name === table);
     if (!tableInfo) {
       throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
@@ -783,94 +1071,109 @@ export class PostgresEngine {
     const safeSize = Math.max(1, Math.min(1000, Math.floor(pageSize)));
     const offset = safePage * safeSize;
     const safeTimeout = Math.max(500, Math.floor(timeoutMs));
+    const connectTimeoutMs =
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 
-    const pool = this.getPool(params);
-    const client = await pool.connect();
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
+    let tainted = false;
 
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
-      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+      return await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
 
-      const dataSql = hasWhere
-        ? `SELECT * FROM ${qTable}${whereClause}${orderClause} LIMIT $2 OFFSET $3`
-        : `SELECT * FROM ${qTable}${orderClause} LIMIT $1 OFFSET $2`;
-      const dataValues = hasWhere
-        ? [whereParam, safeSize + 1, offset]
-        : [safeSize + 1, offset];
+          const dataSql = hasWhere
+            ? `SELECT * FROM ${qTable}${whereClause}${orderClause} LIMIT $2 OFFSET $3`
+            : `SELECT * FROM ${qTable}${orderClause} LIMIT $1 OFFSET $2`;
+          const dataValues = hasWhere
+            ? [whereParam, safeSize + 1, offset]
+            : [safeSize + 1, offset];
 
-      const res = await client.query<unknown[]>({
-        text: dataSql,
-        values: dataValues,
-        rowMode: "array",
-      });
+          const res = await client.query<unknown[]>({
+            text: dataSql,
+            values: dataValues,
+            rowMode: "array",
+          });
 
-      const hasMore = res.rows.length > safeSize;
-      const pageRawRows = hasMore ? res.rows.slice(0, safeSize) : res.rows;
+          const hasMore = res.rows.length > safeSize;
+          const pageRawRows = hasMore ? res.rows.slice(0, safeSize) : res.rows;
 
-      let totalRows: number;
-      let totalRowsEstimated: boolean;
+          let totalRows: number;
+          let totalRowsEstimated: boolean;
 
-      if (!hasMore) {
-        totalRows = offset + pageRawRows.length;
-        totalRowsEstimated = false;
-        if (!hasWhere) {
-          tableInfo.exactRowCount = totalRows;
-        }
-      } else if (!hasWhere && tableInfo.exactRowCount !== undefined) {
-        totalRows = tableInfo.exactRowCount;
-        totalRowsEstimated = false;
-      } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
-        totalRows = !hasWhere
-          ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
-          : offset + pageRawRows.length;
-        totalRowsEstimated = true;
-      } else {
-        totalRows = hasWhere
-          ? offset + pageRawRows.length
-          : tableInfo.estimatedRows;
-        totalRowsEstimated = true;
-        try {
-          const cntRes = await client.query<{ cnt: string }>(
-            `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
-            hasWhere ? [whereParam] : []
-          );
-          totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
-          totalRowsEstimated = false;
-          if (!hasWhere) {
-            tableInfo.exactRowCount = totalRows;
+          if (!hasMore) {
+            totalRows = offset + pageRawRows.length;
+            totalRowsEstimated = false;
+            if (!hasWhere) {
+              tableInfo.exactRowCount = totalRows;
+            }
+          } else if (!hasWhere && tableInfo.exactRowCount !== undefined) {
+            totalRows = tableInfo.exactRowCount;
+            totalRowsEstimated = false;
+          } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
+            totalRows = !hasWhere
+              ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
+              : offset + pageRawRows.length;
+            totalRowsEstimated = true;
+          } else {
+            totalRows = hasWhere
+              ? offset + pageRawRows.length
+              : tableInfo.estimatedRows;
+            totalRowsEstimated = true;
+            try {
+              const cntRes = await client.query<{ cnt: string }>(
+                `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
+                hasWhere ? [whereParam] : []
+              );
+              totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
+              totalRowsEstimated = false;
+              if (!hasWhere) {
+                tableInfo.exactRowCount = totalRows;
+              }
+            } catch {
+              // Keep fallback row count if COUNT(*) times out on large tables.
+            }
           }
-        } catch {
-          // Keep fallback row count if COUNT(*) times out on large tables.
-        }
-      }
 
-      const timeMs = Math.round(performance.now() - start);
-      return {
-        columns: extractColumns(res.fields),
-        rows: pageRawRows.map((r) => r.map(sanitizeCellValue)),
-        totalRows,
-        totalRowsEstimated,
-        hasMore,
-        timeMs,
-      };
+          const timeMs = Math.round(performance.now() - start);
+          return {
+            columns: extractColumns(res.fields),
+            rows: pageRawRows.map((r) => r.map(sanitizeCellValue)),
+            totalRows,
+            totalRowsEstimated,
+            hasMore,
+            timeMs,
+          };
+        },
+        safeTimeout
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      let rollbackErr: Error | undefined;
-      try {
-        await client.query("ROLLBACK");
-      } catch (e) {
-        rollbackErr = e instanceof Error ? e : new Error(String(e));
-      }
-      client.release(rollbackErr);
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
     }
   }
 
   public async countTableRows(
     params: DbConnectionParams,
     table: string,
-    timeoutMs = 5000
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    opts?: EngineTimeoutOptions
   ): Promise<number> {
-    const catalog = await this.loadCatalog(params);
+    const catalog = await this.loadCatalog(params, false, opts);
     const tableInfo = catalog.tables.find((t) => t.name === table);
     if (!tableInfo) {
       throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
@@ -881,90 +1184,120 @@ export class PostgresEngine {
       tableInfo.rawName ?? tableInfo.name
     );
     const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const pool = this.getPool(params);
-    const client = await pool.connect();
+    const connectTimeoutMs =
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
-      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
-      const cntRes = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt FROM ${qTable}`
+      return await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+          const cntRes = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt FROM ${qTable}`
+          );
+          const count = Number(cntRes.rows[0]?.cnt ?? 0);
+          tableInfo.exactRowCount = count;
+          return count;
+        },
+        safeTimeout
       );
-      const count = Number(cntRes.rows[0]?.cnt ?? 0);
-      tableInfo.exactRowCount = count;
-      return count;
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      let rollbackErr: Error | undefined;
-      try {
-        await client.query("ROLLBACK");
-      } catch (e) {
-        rollbackErr = e instanceof Error ? e : new Error(String(e));
-      }
-      client.release(rollbackErr);
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
     }
   }
 
   public async describeTable(
     params: DbConnectionParams,
     table: string,
-    timeoutMs = 5000
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    opts?: EngineTimeoutOptions
   ): Promise<RemoteQueryResult> {
-    const catalog = await this.loadCatalog(params);
+    const catalog = await this.loadCatalog(params, false, opts);
     const tableInfo = catalog.tables.find((t) => t.name === table);
     if (!tableInfo) {
       throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
     }
 
     const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const pool = this.getPool(params);
-    const client = await pool.connect();
+    const connectTimeoutMs =
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
+    let tainted = false;
 
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
-      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+      return await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
 
-      const res = await client.query<unknown[]>({
-        text: `SELECT a.attname AS column_name,
-                      pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-                      CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-                      pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default
-               FROM pg_attribute a
-               JOIN pg_class c ON c.oid = a.attrelid
-               JOIN pg_namespace n ON n.oid = c.relnamespace
-               LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-               WHERE n.nspname = $1
-                 AND c.relname = $2
-                 AND a.attnum > 0
-                 AND NOT a.attisdropped
-               ORDER BY a.attnum`,
-        values: [
-          tableInfo.schema ?? "public",
-          tableInfo.rawName ?? tableInfo.name,
-        ],
-        rowMode: "array",
-      });
-      const timeMs = Math.round(performance.now() - start);
-      return {
-        columns: extractColumns(res.fields),
-        rows: res.rows.map((r) => r.map(sanitizeCellValue)),
-        totalRows: res.rows.length,
-        timeMs,
-      };
+          const res = await client.query<unknown[]>({
+            text: `SELECT a.attname AS column_name,
+                          pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                          CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+                          pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default
+                   FROM pg_attribute a
+                   JOIN pg_class c ON c.oid = a.attrelid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                   WHERE n.nspname = $1
+                     AND c.relname = $2
+                     AND a.attnum > 0
+                     AND NOT a.attisdropped
+                   ORDER BY a.attnum`,
+            values: [
+              tableInfo.schema ?? "public",
+              tableInfo.rawName ?? tableInfo.name,
+            ],
+            rowMode: "array",
+          });
+          const timeMs = Math.round(performance.now() - start);
+          return {
+            columns: extractColumns(res.fields),
+            rows: res.rows.map((r) => r.map(sanitizeCellValue)),
+            totalRows: res.rows.length,
+            timeMs,
+          };
+        },
+        safeTimeout
+      );
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      let rollbackErr: Error | undefined;
-      try {
-        await client.query("ROLLBACK");
-      } catch (e) {
-        rollbackErr = e instanceof Error ? e : new Error(String(e));
-      }
-      client.release(rollbackErr);
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
     }
   }
 
   public async runReadOnlyQuery(
     params: DbConnectionParams,
     sql: string,
-    timeoutMs = 5000
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    opts?: EngineTimeoutOptions
   ): Promise<RemoteQueryResult> {
     if (!isReadOnlySql(sql, "postgres")) {
       throw new Error(
@@ -973,39 +1306,53 @@ export class PostgresEngine {
     }
 
     const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const pool = this.getPool(params);
-    const client = await pool.connect();
+    const connectTimeoutMs =
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
     const start = performance.now();
+    let tainted = false;
 
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
-      await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+      return await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
 
-      // Passing values: [] forces PostgreSQL's Extended Query Protocol, rejecting multi-statement strings at the wire level.
-      const res = await client.query<unknown[]>({
-        text: sql,
-        values: [],
-        rowMode: "array",
-      });
-      const timeMs = Math.round(performance.now() - start);
-      const sanitized = res.rows.map((r) =>
-        Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
+          // Passing values: [] forces PostgreSQL's Extended Query Protocol, rejecting multi-statement strings at the wire level.
+          const res = await client.query<unknown[]>({
+            text: sql,
+            values: [],
+            rowMode: "array",
+          });
+          const timeMs = Math.round(performance.now() - start);
+          const sanitized = res.rows.map((r) =>
+            Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
+          );
+
+          return {
+            columns: extractColumns(res.fields),
+            rows: sanitized,
+            totalRows: sanitized.length,
+            timeMs,
+          };
+        },
+        safeTimeout
       );
-
-      return {
-        columns: extractColumns(res.fields),
-        rows: sanitized,
-        totalRows: sanitized.length,
-        timeMs,
-      };
+    } catch (err) {
+      tainted = true;
+      throw err;
     } finally {
-      let rollbackErr: Error | undefined;
-      try {
-        await client.query("ROLLBACK");
-      } catch (e) {
-        rollbackErr = e instanceof Error ? e : new Error(String(e));
-      }
-      client.release(rollbackErr);
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
     }
   }
 }

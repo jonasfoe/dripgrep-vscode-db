@@ -41,11 +41,25 @@ export {
 } from "./dripViewDeepLink";
 export {
   buildTimedSelectSql,
+  DEFAULT_CATALOG_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
   isMariaDbVersion,
   isReadOnlySql,
   MysqlEngine,
+  type EngineTimeoutOptions,
 } from "./mysqlEngine";
 export { PostgresEngine } from "./postgresEngine";
+export {
+  acquireWithTimeout,
+  formatConnectTimeoutError,
+  formatQueryTimeoutError,
+  isServerQueryTimeoutError,
+  raceWithCancelGrace,
+  runWithBoundedEnd,
+  runWithBoundedRollback,
+  type TimeoutDialect,
+} from "./timeout";
 export {
   buildMysqlTlsOptions,
   buildPostgresTlsConfig,

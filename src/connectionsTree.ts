@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
 import { formatDripDbUri } from "./glob";
-import { MysqlEngine } from "./mysqlEngine";
+import { MysqlEngine, type EngineTimeoutOptions } from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
 import type {
   CatalogColumn,
@@ -45,7 +45,8 @@ export class ConnectionsTreeProvider
   constructor(
     private readonly store: ConnectionStore,
     private readonly mysqlEngine: MysqlEngine,
-    private readonly postgresEngine: PostgresEngine
+    private readonly postgresEngine: PostgresEngine,
+    private readonly getTimeoutOptions: () => EngineTimeoutOptions = () => ({})
   ) {
     this.sub = this.store.onDidChange(() => this.refresh());
   }
@@ -122,10 +123,11 @@ export class ConnectionsTreeProvider
       try {
         const params = await this.store.getWithSecret(element.conn.id);
         if (!params) return [];
+        const timeoutOpts = this.getTimeoutOptions();
         const catalog: CatalogInfo =
           params.dialect === "postgres"
-            ? await this.postgresEngine.loadCatalog(params)
-            : await this.mysqlEngine.loadCatalog(params);
+            ? await this.postgresEngine.loadCatalog(params, false, timeoutOpts)
+            : await this.mysqlEngine.loadCatalog(params, false, timeoutOpts);
         return catalog.tables.map((table) => ({
           kind: "table",
           conn: element.conn,

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
 ### Added
 - **Connection & catalog timeout settings:** Added `dripgrepDb.connectTimeoutMs` (default `10000` ms) and `dripgrepDb.catalogTimeoutMs` (default `15000` ms) to bound connection handshakes, TLS probes, pool checkouts, and Explorer/schema catalog loads independently of `dripgrepDb.queryTimeoutMs`.
 

@@ -21,7 +21,7 @@ function dialectLabel(dialect: DbDialect): string {
   return dialect === "postgres" ? "PostgreSQL" : "MySQL";
 }
 
-function formatTlsBadge(conn: ConnectionMetadata): string {
+export function formatTlsBadge(conn: ConnectionMetadata): string {
   if (conn.ssl === "require") return "TLS: CA-verified";
   if (conn.ssl === "pin-cert") {
     const shortFp = conn.sslCertFingerprint256

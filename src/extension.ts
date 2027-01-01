@@ -2,7 +2,11 @@ import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
 import { parseConnectionUri } from "./connectionUri";
-import { ConnectionsTreeProvider, type DbTreeNode } from "./connectionsTree";
+import {
+  ConnectionsTreeProvider,
+  formatTlsBadge,
+  type DbTreeNode,
+} from "./connectionsTree";
 import {
   DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
   deliverCredentialsToRecipient,
@@ -425,7 +429,54 @@ async function pickConnection(
   return picked?.conn;
 }
 
-async function promptEditConnection(
+async function promptConfigureTls(
+  conn: ConnectionMetadata,
+  store: ConnectionStore,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): Promise<void> {
+  const updatedTls = await promptTlsModeAndPin({
+    dialect: conn.dialect,
+    host: conn.host,
+    port: conn.port,
+    title: `${conn.name}: Configure TLS / SSL Mode`,
+  });
+  if (!updatedTls) return;
+  const {
+    sslCertFingerprint256: _oldFp,
+    sslCertSummary: _oldSummary,
+    ...restMeta
+  } = conn;
+  const updatedMeta: ConnectionMetadata = {
+    ...restMeta,
+    ssl: updatedTls.ssl,
+    ...(updatedTls.sslCertFingerprint256
+      ? {
+          sslCertFingerprint256: updatedTls.sslCertFingerprint256,
+          sslCertSummary: updatedTls.sslCertSummary,
+        }
+      : {}),
+  };
+  const eng = engineFor(conn.dialect, mysqlEngine, postgresEngine);
+  await eng.closePool(conn.id);
+  await store.save(updatedMeta);
+  const refreshedParams = await store.getWithSecret(conn.id);
+  if (refreshedParams) {
+    try {
+      const res = await eng.testConnection(refreshedParams, getEngineOptions());
+      void vscode.window.showInformationMessage(
+        `${conn.name}: TLS updated (${dialectLabel(refreshedParams.dialect)} ${res.version}, ${res.tableCount} tables).`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      void vscode.window.showErrorMessage(
+        `${conn.name}: TLS setting saved, but test failed: ${msg}`
+      );
+    }
+  }
+}
+
+async function promptEditConnectionDetails(
   conn: ConnectionMetadata,
   store: ConnectionStore,
   mysqlEngine: MysqlEngine,
@@ -631,6 +682,88 @@ async function promptRotatePassword(
   }
 }
 
+async function promptManageSingleConnection(
+  initialConn: ConnectionMetadata,
+  store: ConnectionStore,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): Promise<void> {
+  const conn = store.get(initialConn.id) ?? initialConn;
+  const endpoint = `${conn.user}@${conn.host}:${conn.port}/${conn.database}`;
+
+  type MenuAction =
+    | "editDetails"
+    | "tls"
+    | "password"
+    | "open"
+    | "test"
+    | "refresh"
+    | "delete";
+
+  const items: Array<vscode.QuickPickItem & { id?: MenuAction }> = [
+    { label: "Settings", kind: vscode.QuickPickItemKind.Separator },
+    {
+      label: "$(edit) Edit Connection Details…",
+      description: `${endpoint} · Default search: ${conn.defaultEnabled ? "On" : "Off"}`,
+      id: "editDetails",
+    },
+    {
+      label: "$(shield) TLS / SSL Mode",
+      description: formatTlsBadge(conn),
+      id: "tls",
+    },
+    {
+      label: "$(key) Rotate Password",
+      description: "Update password stored in SecretStorage",
+      id: "password",
+    },
+    { label: "Actions", kind: vscode.QuickPickItemKind.Separator },
+    { label: "$(table) Open in DripView", id: "open" },
+    { label: "$(plug) Test Connection", id: "test" },
+    { label: "$(refresh) Refresh Cached Schema", id: "refresh" },
+    { label: "$(trash) Delete Connection", id: "delete" },
+  ];
+
+  const actionPick = await vscode.window.showQuickPick(items, {
+    title: conn.name,
+    placeHolder: `${dialectLabel(conn.dialect)} · ${endpoint}`,
+  });
+  if (!actionPick?.id) return;
+
+  switch (actionPick.id) {
+    case "editDetails":
+      await promptEditConnectionDetails(conn, store, mysqlEngine, postgresEngine);
+      break;
+    case "tls":
+      await promptConfigureTls(conn, store, mysqlEngine, postgresEngine);
+      break;
+    case "password":
+      await promptRotatePassword(conn, store, mysqlEngine, postgresEngine);
+      break;
+    case "open":
+      await openUriInDripView(formatDripDbUri(conn.dialect, conn.id));
+      break;
+    case "test":
+      await vscode.commands.executeCommand("dripgrepDb.testConnection", {
+        kind: "connection",
+        conn,
+      } satisfies DbTreeNode);
+      break;
+    case "refresh":
+      await vscode.commands.executeCommand("dripgrepDb.refreshSchema", {
+        kind: "connection",
+        conn,
+      } satisfies DbTreeNode);
+      break;
+    case "delete":
+      await vscode.commands.executeCommand("dripgrepDb.deleteConnection", {
+        kind: "connection",
+        conn,
+      } satisfies DbTreeNode);
+      break;
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const store = new ConnectionStore(context);
   const mysqlEngine = new MysqlEngine();
@@ -697,98 +830,12 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       }
       if (!picked.conn) return;
 
-      const conn = picked.conn;
-      const actionPick = await vscode.window.showQuickPick(
-        [
-          { label: "$(table) Open in DripView", id: "open" },
-          { label: "$(plug) Test Connection", id: "test" },
-          { label: "$(edit) Edit Connection", id: "edit" },
-          { label: "$(key) Rotate Password", id: "password" },
-          { label: "$(shield) Configure TLS / Re-pin Certificate", id: "tls" },
-          { label: "$(refresh) Refresh Cached Schema", id: "refresh" },
-          { label: "$(trash) Delete Connection", id: "delete" },
-        ],
-        {
-          title: conn.name,
-          placeHolder: `${conn.user}@${conn.host}:${conn.port}/${conn.database}`,
-        }
+      await promptManageSingleConnection(
+        picked.conn,
+        store,
+        mysqlEngine,
+        postgresEngine
       );
-      if (!actionPick) return;
-
-      switch (actionPick.id) {
-        case "open":
-          await openUriInDripView(formatDripDbUri(conn.dialect, conn.id));
-          break;
-        case "test":
-          await vscode.commands.executeCommand("dripgrepDb.testConnection", {
-            kind: "connection",
-            conn,
-          } satisfies DbTreeNode);
-          break;
-        case "edit":
-          await promptEditConnection(conn, store, mysqlEngine, postgresEngine);
-          break;
-        case "password":
-          await promptRotatePassword(conn, store, mysqlEngine, postgresEngine);
-          break;
-        case "tls": {
-          const updatedTls = await promptTlsModeAndPin({
-            dialect: conn.dialect,
-            host: conn.host,
-            port: conn.port,
-            title: `${conn.name}: Configure TLS / SSL Mode`,
-          });
-          if (!updatedTls) break;
-          const {
-            sslCertFingerprint256: _oldFp,
-            sslCertSummary: _oldSummary,
-            ...restMeta
-          } = conn;
-          const updatedMeta: ConnectionMetadata = {
-            ...restMeta,
-            ssl: updatedTls.ssl,
-            ...(updatedTls.sslCertFingerprint256
-              ? {
-                  sslCertFingerprint256: updatedTls.sslCertFingerprint256,
-                  sslCertSummary: updatedTls.sslCertSummary,
-                }
-              : {}),
-          };
-          const eng = engineFor(conn.dialect, mysqlEngine, postgresEngine);
-          await eng.closePool(conn.id);
-          await store.save(updatedMeta);
-          const refreshedParams = await store.getWithSecret(conn.id);
-          if (refreshedParams) {
-            try {
-              const res = await eng.testConnection(
-                refreshedParams,
-                getEngineOptions()
-              );
-              void vscode.window.showInformationMessage(
-                `${conn.name}: TLS updated (${dialectLabel(refreshedParams.dialect)} ${res.version}, ${res.tableCount} tables).`
-              );
-            } catch (err: unknown) {
-              const msg = err instanceof Error ? err.message : String(err);
-              void vscode.window.showErrorMessage(
-                `${conn.name}: TLS setting saved, but test failed: ${msg}`
-              );
-            }
-          }
-          break;
-        }
-        case "refresh":
-          await vscode.commands.executeCommand("dripgrepDb.refreshSchema", {
-            kind: "connection",
-            conn,
-          } satisfies DbTreeNode);
-          break;
-        case "delete":
-          await vscode.commands.executeCommand("dripgrepDb.deleteConnection", {
-            kind: "connection",
-            conn,
-          } satisfies DbTreeNode);
-          break;
-      }
     }
   );
 
@@ -804,7 +851,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
               "Select a connection to edit"
             );
       if (!conn) return;
-      await promptEditConnection(conn, store, mysqlEngine, postgresEngine);
+      await promptManageSingleConnection(conn, store, mysqlEngine, postgresEngine);
     }
   );
 

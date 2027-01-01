@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Unified connection management menu:** `Edit Connection` (including the DripDB Connections tree right-click menu) and `Manage Connections` now share a single per-connection menu showing current connection details, TLS/SSL mode, password rotation, and actions.
+
 ## [0.7.2] - 2027-01-01
 
 ### Fixed

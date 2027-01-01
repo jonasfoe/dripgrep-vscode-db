@@ -227,7 +227,7 @@
     "build": "node esbuild.config.js",
     "watch": "node esbuild.config.js --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/connectionStore.test.mjs test/connectionUri.test.mjs test/dripViewDeepLink.test.mjs test/mysqlEngine.test.mjs test/packaging.test.mjs test/postgresEngine.test.mjs test/tls.test.mjs",
+    "test": "node --test test/connectionStore.test.mjs test/connectionUri.test.mjs test/dripViewDeepLink.test.mjs test/mysqlEngine.test.mjs test/packaging.test.mjs test/postgresEngine.test.mjs test/property.test.mjs test/tls.test.mjs",
     "test:integration": "node test/run-integration.mjs all",
     "test:integration:mysql": "node test/run-integration.mjs mysql",
     "test:integration:mariadb": "node test/run-integration.mjs mariadb",
@@ -244,6 +244,7 @@
     "@types/pg": "^8.11.10",
     "@types/vscode": "^1.100.0",
     "esbuild": "^0.28.2",
+    "fast-check": "^5.0.1",
     "typescript": "^7.1.2"
   }
 }

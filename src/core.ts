@@ -51,6 +51,12 @@ export {
 } from "./mysqlEngine";
 export { PostgresEngine } from "./postgresEngine";
 export {
+  tokenizeSql,
+  type SqlDialect,
+  type SqlToken,
+  type TokenizeResult,
+} from "./sqlTokenizer";
+export {
   acquireWithTimeout,
   formatConnectTimeoutError,
   formatQueryTimeoutError,

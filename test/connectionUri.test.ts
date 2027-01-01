@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const { parseConnectionUri } = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { parseConnectionUri } from "../src/connectionUri";
 test("parseConnectionUri parses mysql, mariadb, and postgres URIs with defaults", () => {
   assert.deepEqual(
     parseConnectionUri("mysql://alice:secret@db.internal/chinook"),

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import path from "node:path";
-import { after, before, describe, it } from "node:test";
+import { afterAll, beforeAll, describe, it } from "vitest";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import pg from "pg";
@@ -9,9 +8,8 @@ import pg from "pg";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const { MysqlEngine, PostgresEngine } = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { MysqlEngine } from "../src/mysqlEngine";
+import { PostgresEngine } from "../src/postgresEngine";
 const selectedDialect = (process.env.DRIPGREP_TEST_DIALECT || "all").toLowerCase();
 if (!["all", "mysql", "mariadb", "postgres"].includes(selectedDialect)) {
   throw new Error(
@@ -432,12 +430,12 @@ for (const kind of ["mysql", "mariadb"]) {
     const cfg = resolveMysqlLikeConfig(kind);
     let seedConn;
 
-    before(async () => {
+    beforeAll(async () => {
       seedConn = await connectMysqlWithRetry(cfg, label);
       await seedMysqlTables(seedConn);
     });
 
-    after(async () => {
+    afterAll(async () => {
       if (seedConn) {
         try {
           await dropMysqlTables(seedConn);
@@ -583,12 +581,12 @@ if (shouldRun("postgres")) {
     const cfg = resolvePostgresConfig();
     let seedClient;
 
-    before(async () => {
+    beforeAll(async () => {
       seedClient = await connectPostgresWithRetry(cfg);
       await seedPostgresTables(seedClient);
     });
 
-    after(async () => {
+    afterAll(async () => {
       if (seedClient) {
         try {
           await dropPostgresTables(seedClient);

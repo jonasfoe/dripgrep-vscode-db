@@ -16,32 +16,13 @@ const extensionBuild = {
   minify: production,
 };
 
-/** @type {import('esbuild').BuildOptions} */
-const coreBuild = {
-  entryPoints: ["src/core.ts"],
-  bundle: true,
-  outfile: "dist/core.cjs",
-  platform: "node",
-  format: "cjs",
-  target: "node20",
-  external: ["pg-native"],
-  sourcemap: !production,
-  minify: production,
-};
-
 async function main() {
   if (watch) {
-    const [extCtx, coreCtx] = await Promise.all([
-      esbuild.context(extensionBuild),
-      esbuild.context(coreBuild),
-    ]);
-    await Promise.all([extCtx.watch(), coreCtx.watch()]);
+    const extCtx = await esbuild.context(extensionBuild);
+    await extCtx.watch();
     console.log("Watching for changes...");
   } else {
-    await Promise.all([
-      esbuild.build(extensionBuild),
-      esbuild.build(coreBuild),
-    ]);
+    await esbuild.build(extensionBuild);
     console.log("Build complete.");
   }
 }

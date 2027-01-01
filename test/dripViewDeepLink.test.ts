@@ -1,19 +1,11 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const {
-  DRIPVIEW_EXTENSION_ID,
-  DRIPVIEW_OPEN_AT_COMMAND,
-  openInDripView,
-} = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { DRIPVIEW_EXTENSION_ID, DRIPVIEW_OPEN_AT_COMMAND, openInDripView } from "../src/dripViewDeepLink";
 test("openInDripView activates dormant DripView before checking commands", async () => {
   const registered = new Set();
   const executed = [];

@@ -2,26 +2,16 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Duplex } from "node:stream";
-import test from "node:test";
+import { onTestFinished, test } from "vitest";
 import tls from "node:tls";
 
-const require = createRequire(import.meta.url);
-const {
-  buildMysqlTlsOptions,
-  buildPostgresTlsConfig,
-  computeCertFingerprint256,
-  MysqlEngine,
-  normalizeCertFingerprint256,
-  PinnedPostgresTlsStream,
-  PostgresEngine,
-  probeServerCertificate,
-} = require("../dist/core.cjs");
-
+import { MysqlEngine } from "../src/mysqlEngine";
+import { PostgresEngine } from "../src/postgresEngine";
+import { buildMysqlTlsOptions, buildPostgresTlsConfig, computeCertFingerprint256, normalizeCertFingerprint256, PinnedPostgresTlsStream, probeServerCertificate } from "../src/tls";
 function generateCertFixtures(dir) {
   const run = (args) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" });
 
@@ -417,9 +407,9 @@ test("normalizeCertFingerprint256 and TLS config builders enforce strict default
   assert.equal(typeof pgPinned.stream, "function");
 });
 
-test("probeServerCertificate and pre-auth certificate pinning work for PostgreSQL and MySQL (including CA-signed certs)", async (t) => {
+test("probeServerCertificate and pre-auth certificate pinning work for PostgreSQL and MySQL (including CA-signed certs)", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dripdb-tls-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fx = generateCertFixtures(dir);
 
   // 1. PostgreSQL probe ('S' and 'N')

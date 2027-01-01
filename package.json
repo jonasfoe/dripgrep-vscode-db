@@ -228,7 +228,9 @@
     "watch": "node esbuild.config.js --watch",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware --tsconfig tsconfig.json src",
-    "test": "node --test test/connectionStore.test.mjs test/connectionUri.test.mjs test/dripViewDeepLink.test.mjs test/mysqlEngine.test.mjs test/packaging.test.mjs test/postgresEngine.test.mjs test/property.test.mjs test/tls.test.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
     "test:integration": "node test/run-integration.mjs all",
     "test:integration:mysql": "node test/run-integration.mjs mysql",
     "test:integration:mariadb": "node test/run-integration.mjs mariadb",
@@ -244,10 +246,12 @@
     "@types/node": "^22.20.8",
     "@types/pg": "^8.11.10",
     "@types/vscode": "^1.100.0",
+    "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "^0.28.2",
     "fast-check": "^5.0.1",
     "oxlint": "^1.100.0",
     "oxlint-tsgolint": "^7.1.2000",
-    "typescript": "^7.1.2"
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

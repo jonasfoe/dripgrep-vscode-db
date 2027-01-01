@@ -1,32 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const {
-  buildTimedSelectSql,
-  buildWherePredicate,
-  classifyMysqlType,
-  DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS,
-  deliverCredentialsToRecipient,
-  findUtf8Spans,
-  formatDripDbUri,
-  globToRegExp,
-  isBroadWildcardGlob,
-  isMariaDbVersion,
-  isReadOnlySql,
-  isTrustedCredentialRecipient,
-  matchesWhereCaseSensitive,
-  MysqlEngine,
-  parseDripDbUri,
-  quoteMysqlIdent,
-} = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS, deliverCredentialsToRecipient, isTrustedCredentialRecipient } from "../src/credentialHandoff";
+import { buildWherePredicate, classifyMysqlType, columnAllowed, findUtf8Spans, formatDripDbUri, globToRegExp, isBroadWildcardGlob, matchesWhereCaseSensitive, parseDripDbUri, quoteMysqlIdent } from "../src/glob";
+import { buildTimedSelectSql, isMariaDbVersion, isReadOnlySql, MysqlEngine } from "../src/mysqlEngine";
 test("DripDB URI formatting and parsing roundtrip", () => {
   const uri = formatDripDbUri("mysql", "conn-123");
   assert.equal(uri, "dripdb://mysql/conn-123");
@@ -123,7 +104,6 @@ test("classifyMysqlType and buildWherePredicate filter incompatible types safely
 test("quoteMysqlIdent, findUtf8Spans, and isReadOnlySql", () => {
   assert.equal(quoteMysqlIdent("weird`table"), "`weird``table`");
 
-  const { columnAllowed } = require(path.join(rootDir, "dist", "core.cjs"));
   assert.equal(columnAllowed("user_email", ["*email*"]), true);
   assert.equal(columnAllowed("user_1", ["user_?"]), true);
   assert.equal(columnAllowed("user_12", ["user_?"]), false);

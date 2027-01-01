@@ -13,15 +13,22 @@ if (!VALID_DIALECTS.has(dialect)) {
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const testFile = path.join(__dirname, "liveDb.integration.test.mjs");
+const rootDir = path.resolve(__dirname, "..");
+const vitestBin = path.join(rootDir, "node_modules", "vitest", "vitest.mjs");
 
-const res = spawnSync(process.execPath, ["--test", testFile], {
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    DRIPGREP_TEST_DIALECT: dialect,
-  },
-});
+const res = spawnSync(
+  process.execPath,
+  [vitestBin, "run", "test/liveDb.integration.test.ts"],
+  {
+    stdio: "inherit",
+    cwd: rootDir,
+    env: {
+      ...process.env,
+      DRIPGREP_RUN_INTEGRATION: "1",
+      DRIPGREP_TEST_DIALECT: dialect,
+    },
+  }
+);
 
 if (res.error) {
   console.error(res.error);

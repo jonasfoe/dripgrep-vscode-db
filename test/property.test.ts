@@ -1,20 +1,10 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import test from "node:test";
+import { test } from "vitest";
 import * as fc from "fast-check";
 
-const require = createRequire(import.meta.url);
-const {
-  formatDripDbUri,
-  globToRegExp,
-  isReadOnlySql,
-  matchesGlob,
-  parseDripDbUri,
-  quoteMysqlIdent,
-  quotePostgresIdent,
-  tokenizeSql,
-} = require("../dist/core.cjs");
-
+import { formatDripDbUri, globToRegExp, matchesGlob, parseDripDbUri, quoteMysqlIdent, quotePostgresIdent } from "../src/glob";
+import { isReadOnlySql } from "../src/mysqlEngine";
+import { tokenizeSql } from "../src/sqlTokenizer";
 const RUNS = 200;
 
 const adversarialSqlFragment = fc.oneof(

@@ -1,23 +1,12 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const {
-  buildWherePredicate,
-  classifyPostgresType,
-  formatDripDbUri,
-  parseDripDbUri,
-  PostgresEngine,
-  quotePostgresIdent,
-  quotePostgresTable,
-} = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { buildWherePredicate, classifyPostgresType, formatDripDbUri, parseDripDbUri, quotePostgresIdent, quotePostgresTable } from "../src/glob";
+import { PostgresEngine } from "../src/postgresEngine";
 test("PostgreSQL DripDB URI, identifiers, and type classification", () => {
   const uri = formatDripDbUri("postgres", "pg-chinook-1");
   assert.equal(uri, "dripdb://postgres/pg-chinook-1");

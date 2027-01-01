@@ -1,19 +1,12 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import test from "node:test";
-import { createRequire } from "node:module";
+import { test } from "vitest";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-const require = createRequire(import.meta.url);
-const {
-  CONNECTIONS_KEY,
-  ConnectionStore,
-  SHARED_CONNECTIONS_SECRET_KEY,
-} = require(path.join(rootDir, "dist", "core.cjs"));
-
+import { CONNECTIONS_KEY, ConnectionStore, SHARED_CONNECTIONS_SECRET_KEY } from "../src/connectionStore";
 function createMemento(initial = {}) {
   const map = new Map(Object.entries(initial));
   return {

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-01
+
 ### Fixed
 - **Hardened read-only SQL checks:** Blocked trailing-decimal keyword bypasses, repeated `EXPLAIN EXPLAIN` statements, and additional mutating or maintenance statements in read-only SQL validation.
 - **Safer URI & metadata handling:** Rejected control characters, NUL bytes, and path-traversal segments in database and deep-link URIs; stopped echoing raw TLS mode values in URI errors; and stripped unexpected or sensitive fields (such as passwords and `readOnly` flags) from saved connection metadata.

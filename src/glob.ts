@@ -34,7 +34,7 @@ export function formatDripDbUri(dialect: DbDialect, id: string): string {
 export function parseDripDbUri(
   rawUri: string
 ): { dialect: DbDialect; id: string } | null {
-  const match = /^dripdb:\/\/([a-z0-9_-]+)\/([^/?#]+)/i.exec(rawUri.trim());
+  const match = /^dripdb:\/\/([a-z0-9_-]+)\/([^/?#]+)$/i.exec(rawUri.trim());
   if (!match) return null;
   const dialect = match[1].toLowerCase();
   if (dialect !== "mysql" && dialect !== "postgres") return null;
@@ -66,24 +66,37 @@ export function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function globToRegExp(glob: string, caseSensitive: boolean): RegExp {
-  let regex = "^";
-  let prevStar = false;
-  for (const ch of glob) {
-    if (ch === "*") {
-      if (!prevStar) {
-        regex += ".*";
-        prevStar = true;
-      }
-    } else if (ch === "?") {
-      regex += ".";
-      prevStar = false;
+function globSegmentToRegex(segment: string): string {
+  let out = "";
+  for (const ch of segment) {
+    if (ch === "?") {
+      out += ".";
     } else {
-      regex += escapeRegex(ch);
-      prevStar = false;
+      out += escapeRegex(ch);
     }
   }
-  regex += "$";
+  return out;
+}
+
+export function globToRegExp(glob: string, caseSensitive: boolean): RegExp {
+  const parts = glob.replace(/\*+/g, "*").split("*");
+  if (parts.length === 1) {
+    return new RegExp(
+      `^${globSegmentToRegex(parts[0])}$`,
+      caseSensitive ? "s" : "is"
+    );
+  }
+
+  // Emulate atomic matching for middle wildcard segments via lookahead+backref
+  // so patterns like *a*a*a*x stay linear without exponential backtracking.
+  let regex = `^${globSegmentToRegex(parts[0])}`;
+  let groupIdx = 1;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = globSegmentToRegex(parts[i]);
+    regex += `(?=(.*?${seg}))\\${groupIdx}`;
+    groupIdx += 1;
+  }
+  regex += `.*${globSegmentToRegex(parts[parts.length - 1])}$`;
   return new RegExp(regex, caseSensitive ? "s" : "is");
 }
 
@@ -514,7 +527,11 @@ export function collectCatalogPatternMatches(
       (query.useRegex &&
         (trimmedPattern === "." || trimmedPattern === ".*")));
 
-  const limit = Math.max(query.maxMatchesPerSource, 1);
+  const limit =
+    typeof query.maxMatchesPerSource === "number" &&
+    Number.isFinite(query.maxMatchesPerSource)
+      ? Math.max(1, Math.floor(query.maxMatchesPerSource))
+      : 1;
   const events: SearchEvent[] = [];
   let schemaMatches = 0;
   let columnsScanned = 0;

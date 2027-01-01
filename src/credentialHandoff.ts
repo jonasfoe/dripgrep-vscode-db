@@ -26,6 +26,7 @@ export function isTrustedCredentialRecipient(
   recipientId: string,
   trustedList: readonly string[]
 ): boolean {
+  if (typeof recipientId !== "string") return false;
   const normalized = recipientId.trim().toLowerCase();
   if (!normalized) return false;
   return trustedList.some(
@@ -46,6 +47,12 @@ export async function deliverCredentialsToRecipient(opts: {
   loadParams: () => Promise<DbConnectionParams | null>;
   extensions: ExtensionLookupLike;
 }): Promise<boolean> {
+  if (
+    typeof opts.requestId !== "string" ||
+    typeof opts.recipientId !== "string"
+  ) {
+    return false;
+  }
   const cleanReqId = opts.requestId.trim();
   const cleanRecipient = opts.recipientId.trim();
   if (
@@ -55,13 +62,13 @@ export async function deliverCredentialsToRecipient(opts: {
     return false;
   }
 
-  const params = await opts.loadParams();
-  if (!params) {
+  const ext = opts.extensions.getExtension(cleanRecipient);
+  if (!ext) {
     return false;
   }
 
-  const ext = opts.extensions.getExtension(cleanRecipient);
-  if (!ext) {
+  const params = await opts.loadParams();
+  if (!params) {
     return false;
   }
 

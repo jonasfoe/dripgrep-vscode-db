@@ -50,6 +50,29 @@ function isValidConnectionMetadata(value: unknown): value is ConnectionMetadata 
   );
 }
 
+function sanitizeConnectionMetadata(
+  meta: ConnectionMetadata
+): ConnectionMetadata {
+  const clean: ConnectionMetadata = {
+    id: meta.id,
+    name: meta.name,
+    dialect: meta.dialect,
+    host: meta.host,
+    port: meta.port,
+    database: meta.database,
+    user: meta.user,
+    ssl: meta.ssl,
+    defaultEnabled: Boolean(meta.defaultEnabled),
+  };
+  if (typeof meta.sslCertFingerprint256 === "string") {
+    clean.sslCertFingerprint256 = meta.sslCertFingerprint256;
+  }
+  if (typeof meta.sslCertSummary === "string") {
+    clean.sslCertSummary = meta.sslCertSummary;
+  }
+  return clean;
+}
+
 function parseConnectionMetadataArray(raw: string): ConnectionMetadata[] | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -59,7 +82,7 @@ function parseConnectionMetadataArray(raw: string): ConnectionMetadata[] | null 
     if (!parsed.every(isValidConnectionMetadata)) {
       return null;
     }
-    return parsed.map((c) => ({ ...c }));
+    return parsed.map(sanitizeConnectionMetadata);
   } catch {
     return null;
   }
@@ -104,7 +127,7 @@ export class ConnectionStore implements DisposableLike {
     if (!Array.isArray(raw)) {
       return [];
     }
-    return raw.filter(isValidConnectionMetadata).map((c) => ({ ...c }));
+    return raw.filter(isValidConnectionMetadata).map(sanitizeConnectionMetadata);
   }
 
   private async mirrorGlobalState(all: ConnectionMetadata[]): Promise<void> {
@@ -216,15 +239,19 @@ export class ConnectionStore implements DisposableLike {
     password?: string
   ): Promise<void> {
     await this.ready();
+    const cleanMeta = sanitizeConnectionMetadata(meta);
     if (password !== undefined) {
-      await this.context.secrets.store(`${SECRET_PREFIX}${meta.id}`, password);
+      await this.context.secrets.store(
+        `${SECRET_PREFIX}${cleanMeta.id}`,
+        password
+      );
     }
     const all = this.list();
-    const idx = all.findIndex((c) => c.id === meta.id);
+    const idx = all.findIndex((c) => c.id === cleanMeta.id);
     if (idx >= 0) {
-      all[idx] = meta;
+      all[idx] = cleanMeta;
     } else {
-      all.push(meta);
+      all.push(cleanMeta);
     }
     const serialized = JSON.stringify(all);
     this.cached = all;

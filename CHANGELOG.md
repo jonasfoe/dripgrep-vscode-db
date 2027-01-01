@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Hardened read-only SQL checks:** Blocked trailing-decimal keyword bypasses, repeated `EXPLAIN EXPLAIN` statements, and additional mutating or maintenance statements in read-only SQL validation.
+- **Safer URI & metadata handling:** Rejected control characters, NUL bytes, and path-traversal segments in database and deep-link URIs; stopped echoing raw TLS mode values in URI errors; and stripped unexpected or sensitive fields (such as passwords and `readOnly` flags) from saved connection metadata.
+- **Credential handoff & error scrubbing:** Checked whether trusted recipient extensions are installed before loading credentials, returned `false` safely on invalid runtime handoff arguments, and redacted connection passwords from search warning messages.
+- **Linear glob matching & bounded pagination/timeouts:** Eliminated backtracking stalls on wildcard column filters, clamped non-finite timeouts, pagination parameters, and match caps to safe finite bounds, and stopped out-of-bounds empty pages from overwriting cached row counts.
+
 ## [0.7.1] - 2026-12-30
 
 ### Added

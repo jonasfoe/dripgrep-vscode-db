@@ -6,8 +6,8 @@ import {
   columnAllowed,
   escapeRegex,
   formatDripDbUri,
-  globToRegExp,
   isBroadWildcardGlob,
+  matchesGlob,
   quoteMysqlIdent,
   type ColumnValueKind,
 } from "./glob";
@@ -27,10 +27,12 @@ import type {
 import { tokenizeSql, type SqlToken } from "./sqlTokenizer";
 import {
   acquireWithTimeout,
+  clampFiniteInt,
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
   formatConnectTimeoutError,
+  MAX_TIMEOUT_MS,
   raceWithCancelGrace,
   runWithBoundedEnd,
   runWithBoundedRollback,
@@ -176,13 +178,22 @@ function extractColumns(fields: mysql.FieldPacket[]): RemoteColumnInfo[] {
   }));
 }
 
+export function scrubPassword(message: string, password: string): string {
+  if (!password) return message;
+  let scrubbed = message.split(password).join("[REDACTED]");
+  const encoded = encodeURIComponent(password);
+  if (encoded !== password) {
+    scrubbed = scrubbed.split(encoded).join("[REDACTED]");
+  }
+  return scrubbed;
+}
+
 const ALLOWED_READ_ONLY_LEADING_KEYWORDS = new Set([
   "SELECT",
   "WITH",
   "SHOW",
   "DESCRIBE",
   "DESC",
-  "EXPLAIN",
   "VALUES",
 ]);
 
@@ -190,11 +201,25 @@ const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
   "INSERT",
   "UPDATE",
   "DELETE",
+  "REPLACE",
   "MERGE",
   "CREATE",
   "DROP",
   "ALTER",
   "TRUNCATE",
+  "RENAME",
+  "VACUUM",
+  "REINDEX",
+  "CLUSTER",
+  "REFRESH",
+  "OPTIMIZE",
+  "REPAIR",
+  "HANDLER",
+  "PURGE",
+  "INSTALL",
+  "UNINSTALL",
+  "DISCARD",
+  "CHECKPOINT",
   "COPY",
   "GRANT",
   "REVOKE",
@@ -264,7 +289,8 @@ export function isReadOnlySql(
     const tok = effective[t];
     if (tok.kind !== "word") continue;
     const prev = t > 0 ? effective[t - 1] : undefined;
-    if (prev && prev.kind === "dot") {
+    const prevBeforeDot = t > 1 ? effective[t - 2] : undefined;
+    if (prev && prev.kind === "dot" && prevBeforeDot?.kind === "word") {
       continue;
     }
     if (FORBIDDEN_READ_ONLY_KEYWORDS.has(tok.value)) {
@@ -322,7 +348,12 @@ export function buildTimedSelectSql(
   timeoutMs: number,
   isMariaDb: boolean
 ): string {
-  const safeMs = Math.max(500, Math.floor(timeoutMs));
+  const safeMs = clampFiniteInt(
+    timeoutMs,
+    DEFAULT_QUERY_TIMEOUT_MS,
+    500,
+    MAX_TIMEOUT_MS
+  );
   if (isMariaDb) {
     const seconds = Number((safeMs / 1000).toFixed(3));
     return `SET STATEMENT max_statement_time=${seconds} FOR SELECT ${selectBody}`;
@@ -368,7 +399,12 @@ export class MysqlEngine {
     params: MysqlConnectionParams,
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
   ): mysql.Pool {
-    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    const safeConnectMs = clampFiniteInt(
+      connectTimeoutMs,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     const sig = connectionSignature(params, safeConnectMs);
     const existing = this.pools.get(params.id);
     if (existing && existing.signature === sig) {
@@ -456,7 +492,12 @@ export class MysqlEngine {
     pool: mysql.Pool,
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
   ): Promise<mysql.PoolConnection> {
-    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    const safeConnectMs = clampFiniteInt(
+      connectTimeoutMs,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     return acquireWithTimeout(
       () => pool.getConnection(),
       safeConnectMs,
@@ -484,14 +525,20 @@ export class MysqlEngine {
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     settingName = "dripgrepDb.queryTimeoutMs"
   ): Promise<T> {
-    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs));
+    const safeTimeoutMs = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const raceTimeoutMs = Math.min(MAX_TIMEOUT_MS, safeTimeoutMs + 500);
     if (typeof (pool as { getConnection?: unknown }).getConnection !== "function") {
       return raceWithCancelGrace({
         fn: () =>
           (values !== undefined && typeof queryOpts === "string"
             ? pool.query(queryOpts, values)
             : pool.query(queryOpts as mysql.QueryOptions)) as Promise<T>,
-        timeoutMs: safeTimeoutMs + 500,
+        timeoutMs: raceTimeoutMs,
         dialect: "mysql",
         settingName,
         requestCancel: async () => false,
@@ -514,7 +561,7 @@ export class MysqlEngine {
           (values !== undefined && typeof queryOpts === "string"
             ? conn.query(queryOpts, values)
             : conn.query(queryOpts as mysql.QueryOptions)) as Promise<T>,
-        timeoutMs: safeTimeoutMs + 500,
+        timeoutMs: raceTimeoutMs,
         dialect: "mysql",
         settingName,
         requestCancel: () => this.cancelConnection(pool, conn.threadId),
@@ -594,13 +641,17 @@ export class MysqlEngine {
     params: MysqlConnectionParams,
     opts?: EngineTimeoutOptions
   ): Promise<TestConnectionResult> {
-    const connectTimeoutMs = Math.max(
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
       100,
-      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
-    const catalogTimeoutMs = Math.max(
+    const catalogTimeoutMs = clampFiniteInt(
+      opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      DEFAULT_CATALOG_TIMEOUT_MS,
       500,
-      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
     const conn = await mysql.createConnection({
       host: params.host,
@@ -668,13 +719,17 @@ export class MysqlEngine {
       }
     }
 
-    const connectTimeoutMs = Math.max(
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
       100,
-      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
-    const catalogTimeoutMs = Math.max(
+    const catalogTimeoutMs = clampFiniteInt(
+      opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      DEFAULT_CATALOG_TIMEOUT_MS,
       500,
-      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
 
     const loadPromise = this.fetchCatalogInternal(
@@ -939,7 +994,6 @@ export class MysqlEngine {
           const catalog = await this.loadCatalog(params, false, options);
           if (isCancelled()) return;
 
-          const colRegex = globToRegExp(colGlob, false);
           interface CandidateTask {
             table: CatalogTable;
             col: CatalogColumn;
@@ -954,7 +1008,7 @@ export class MysqlEngine {
 
           for (const table of catalog.tables) {
             for (const col of table.columns) {
-              if (!colRegex.test(col.column)) continue;
+              if (!matchesGlob(col.column, colGlob, false)) continue;
               if (!columnAllowed(col.column, query.columns)) continue;
 
               const colKind = classifyMysqlType(col.dataType, col.columnType);
@@ -997,12 +1051,31 @@ export class MysqlEngine {
             emit(warnings);
           }
 
-          const connectTimeoutMs =
-            options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+          const connectTimeoutMs = clampFiniteInt(
+            options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+            DEFAULT_CONNECT_TIMEOUT_MS,
+            100,
+            MAX_TIMEOUT_MS
+          );
           const pool = this.getPool(params, connectTimeoutMs);
-          const timeoutMs = Math.max(500, Math.floor(options.queryTimeoutMs));
-          const maxTotal = Math.max(1, query.maxMatchesPerSource);
-          const perTableLimit = Math.max(1, options.maxMatchesPerTable);
+          const timeoutMs = clampFiniteInt(
+            options.queryTimeoutMs,
+            DEFAULT_QUERY_TIMEOUT_MS,
+            500,
+            MAX_TIMEOUT_MS
+          );
+          const maxTotal = clampFiniteInt(
+            query.maxMatchesPerSource,
+            1,
+            1,
+            Number.MAX_SAFE_INTEGER
+          );
+          const perTableLimit = clampFiniteInt(
+            options.maxMatchesPerTable,
+            1,
+            1,
+            Number.MAX_SAFE_INTEGER
+          );
 
           let taskIdx = 0;
           const worker = async (): Promise<void> => {
@@ -1073,7 +1146,10 @@ export class MysqlEngine {
                   emit(matchedEvents);
                 }
               } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : String(err);
+                const msg = scrubPassword(
+                  err instanceof Error ? err.message : String(err),
+                  params.password
+                );
                 if (!isCancelled()) {
                   emit([
                     {
@@ -1095,7 +1171,10 @@ export class MysqlEngine {
         }
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = scrubPassword(
+        err instanceof Error ? err.message : String(err),
+        params.password
+      );
       if (!isCancelled()) {
         emit([{ type: "warning", path: uri, message: msg }]);
       }
@@ -1203,11 +1282,16 @@ export class MysqlEngine {
       orderClause = ` ORDER BY ${quoteMysqlIdent(validCol.column)} ${dir}`;
     }
 
-    const safePage = Math.max(0, Math.floor(page));
-    const safeSize = Math.max(1, Math.min(1000, Math.floor(pageSize)));
+    const safeSize = clampFiniteInt(pageSize, 100, 1, 1000);
+    const maxPage = Math.floor(Number.MAX_SAFE_INTEGER / safeSize);
+    const safePage = clampFiniteInt(page, 0, 0, maxPage);
     const offset = safePage * safeSize;
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
 
     const pool = this.getPool(params, connectTimeoutMs);
     const isMariaDb = this.serverFlavors.get(params.id) === true;
@@ -1239,8 +1323,9 @@ export class MysqlEngine {
 
     let totalRows: number;
     let totalRowsEstimated: boolean;
+    const isEmptyPastStart = pageRawRows.length === 0 && offset > 0;
 
-    if (!hasMore) {
+    if (!hasMore && !isEmptyPastStart) {
       totalRows = offset + pageRawRows.length;
       totalRowsEstimated = false;
       if (!where) {
@@ -1251,11 +1336,19 @@ export class MysqlEngine {
       totalRowsEstimated = false;
     } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
       totalRows = !where
-        ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
-        : offset + pageRawRows.length;
+        ? isEmptyPastStart
+          ? tableInfo.estimatedRows
+          : Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
+        : isEmptyPastStart
+          ? 0
+          : offset + pageRawRows.length;
       totalRowsEstimated = true;
     } else {
-      totalRows = where ? offset + pageRawRows.length : tableInfo.estimatedRows;
+      totalRows = where
+        ? isEmptyPastStart
+          ? 0
+          : offset + pageRawRows.length
+        : tableInfo.estimatedRows;
       totalRowsEstimated = true;
       try {
         const [cntRows] = await this.runManagedPoolQuery<
@@ -1274,10 +1367,16 @@ export class MysqlEngine {
           timeoutMs,
           connectTimeoutMs
         );
-        totalRows = Number(cntRows[0]?.cnt ?? totalRows);
-        totalRowsEstimated = false;
-        if (!where) {
-          tableInfo.exactRowCount = totalRows;
+        const cntRaw = cntRows[0]?.cnt;
+        if (cntRaw !== undefined && cntRaw !== null) {
+          const parsedCnt = Number(cntRaw);
+          if (Number.isFinite(parsedCnt) && parsedCnt >= 0) {
+            totalRows = parsedCnt;
+            totalRowsEstimated = false;
+            if (!where) {
+              tableInfo.exactRowCount = totalRows;
+            }
+          }
         }
       } catch {
         // Keep estimated row count if COUNT(*) times out on large tables.
@@ -1393,7 +1492,13 @@ export class MysqlEngine {
     let isMariaDb = this.serverFlavors.get(params.id);
     const conn = await this.acquireConnection(pool, connectTimeoutMs);
     const start = performance.now();
-    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs));
+    const safeTimeoutMs = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const raceTimeoutMs = Math.min(MAX_TIMEOUT_MS, safeTimeoutMs + 500);
     let appliedSessionVar: "max_statement_time" | "max_execution_time" | null = null;
     let tainted = false;
     let destroyed = false;
@@ -1456,7 +1561,7 @@ export class MysqlEngine {
             timeMs,
           };
         },
-        timeoutMs: safeTimeoutMs + 500,
+        timeoutMs: raceTimeoutMs,
         dialect: "mysql",
         requestCancel: () => this.cancelConnection(pool, conn.threadId),
         forceDestroy: destroyOnce,

@@ -5,8 +5,8 @@ import {
   collectCatalogPatternMatches,
   columnAllowed,
   formatDripDbUri,
-  globToRegExp,
   isBroadWildcardGlob,
+  matchesGlob,
   quotePostgresIdent,
   quotePostgresTable,
   type ColumnValueKind,
@@ -16,13 +16,16 @@ import {
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
   isReadOnlySql,
+  scrubPassword,
   type EngineTimeoutOptions,
   type SearchEngineOptions,
   type TestConnectionResult,
 } from "./mysqlEngine";
 import {
   acquireWithTimeout,
+  clampFiniteInt,
   formatConnectTimeoutError,
+  MAX_TIMEOUT_MS,
   raceWithCancelGrace,
   runWithBoundedEnd,
   runWithBoundedRollback,
@@ -239,7 +242,12 @@ export class PostgresEngine {
     params: DbConnectionParams,
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
   ): Pool {
-    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    const safeConnectMs = clampFiniteInt(
+      connectTimeoutMs,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     const sig = connectionSignature(params, safeConnectMs);
     const existing = this.pools.get(params.id);
     if (existing && existing.signature === sig) {
@@ -330,7 +338,12 @@ export class PostgresEngine {
     pool: Pool,
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
   ): Promise<PoolClient> {
-    const safeConnectMs = Math.max(100, Math.floor(connectTimeoutMs));
+    const safeConnectMs = clampFiniteInt(
+      connectTimeoutMs,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     return acquireWithTimeout(
       () => pool.connect(),
       safeConnectMs,
@@ -358,10 +371,15 @@ export class PostgresEngine {
     timeoutMs: number,
     settingName = "dripgrepDb.queryTimeoutMs"
   ): Promise<T> {
-    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs));
+    const safeTimeoutMs = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
     return raceWithCancelGrace({
       fn,
-      timeoutMs: safeTimeoutMs + 500,
+      timeoutMs: Math.min(MAX_TIMEOUT_MS, safeTimeoutMs + 500),
       dialect: "postgres",
       settingName,
       requestCancel: () => this.cancelBackend(pool, this.getBackendPid(client)),
@@ -420,13 +438,17 @@ export class PostgresEngine {
     params: DbConnectionParams,
     opts?: EngineTimeoutOptions
   ): Promise<TestConnectionResult> {
-    const connectTimeoutMs = Math.max(
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
       100,
-      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
-    const catalogTimeoutMs = Math.max(
+    const catalogTimeoutMs = clampFiniteInt(
+      opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      DEFAULT_CATALOG_TIMEOUT_MS,
       500,
-      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
     const client = new Client({
@@ -473,7 +495,7 @@ export class PostgresEngine {
             tableCount: Number(cntRes.rows[0]?.cnt ?? 0),
           };
         },
-        timeoutMs: catalogTimeoutMs + 500,
+        timeoutMs: Math.min(MAX_TIMEOUT_MS, catalogTimeoutMs + 500),
         dialect: "postgres",
         settingName: "dripgrepDb.catalogTimeoutMs",
         requestCancel: async () => false,
@@ -506,13 +528,17 @@ export class PostgresEngine {
       }
     }
 
-    const connectTimeoutMs = Math.max(
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
       100,
-      Math.floor(opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
-    const catalogTimeoutMs = Math.max(
+    const catalogTimeoutMs = clampFiniteInt(
+      opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      DEFAULT_CATALOG_TIMEOUT_MS,
       500,
-      Math.floor(opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS)
+      MAX_TIMEOUT_MS
     );
 
     const loadPromise = this.fetchCatalogInternal(
@@ -537,7 +563,12 @@ export class PostgresEngine {
     catalogTimeoutMs: number
   ): Promise<CatalogInfo> {
     const pool = this.getPool(params, connectTimeoutMs);
-    const safeCatalogMs = Math.max(500, Math.floor(catalogTimeoutMs));
+    const safeCatalogMs = clampFiniteInt(
+      catalogTimeoutMs,
+      DEFAULT_CATALOG_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
 
     const tablesSql = `SELECT n.nspname AS schema_name,
                 c.relname AS table_name,
@@ -796,7 +827,6 @@ export class PostgresEngine {
           const catalog = await this.loadCatalog(params, false, options);
           if (isCancelled()) return;
 
-          const colRegex = globToRegExp(colGlob, false);
           interface CandidateTask {
             table: CatalogTable;
             col: CatalogColumn;
@@ -810,7 +840,7 @@ export class PostgresEngine {
 
           for (const table of catalog.tables) {
             for (const col of table.columns) {
-              if (!colRegex.test(col.column)) continue;
+              if (!matchesGlob(col.column, colGlob, false)) continue;
               if (!columnAllowed(col.column, query.columns)) continue;
 
               const colKind = classifyPostgresType(col.dataType, col.columnType);
@@ -852,12 +882,31 @@ export class PostgresEngine {
             emit(warnings);
           }
 
-          const connectTimeoutMs =
-            options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+          const connectTimeoutMs = clampFiniteInt(
+            options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+            DEFAULT_CONNECT_TIMEOUT_MS,
+            100,
+            MAX_TIMEOUT_MS
+          );
           const pool = this.getPool(params, connectTimeoutMs);
-          const timeoutMs = Math.max(500, Math.floor(options.queryTimeoutMs));
-          const maxTotal = Math.max(1, query.maxMatchesPerSource);
-          const perTableLimit = Math.max(1, options.maxMatchesPerTable);
+          const timeoutMs = clampFiniteInt(
+            options.queryTimeoutMs,
+            DEFAULT_QUERY_TIMEOUT_MS,
+            500,
+            MAX_TIMEOUT_MS
+          );
+          const maxTotal = clampFiniteInt(
+            query.maxMatchesPerSource,
+            1,
+            1,
+            Number.MAX_SAFE_INTEGER
+          );
+          const perTableLimit = clampFiniteInt(
+            options.maxMatchesPerTable,
+            1,
+            1,
+            Number.MAX_SAFE_INTEGER
+          );
 
           let taskIdx = 0;
           const worker = async (): Promise<void> => {
@@ -927,7 +976,10 @@ export class PostgresEngine {
                 }
               } catch (err: unknown) {
                 tainted = true;
-                const msg = err instanceof Error ? err.message : String(err);
+                const msg = scrubPassword(
+                  err instanceof Error ? err.message : String(err),
+                  params.password
+                );
                 if (!isCancelled()) {
                   emit([
                     {
@@ -956,7 +1008,10 @@ export class PostgresEngine {
         }
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = scrubPassword(
+        err instanceof Error ? err.message : String(err),
+        params.password
+      );
       if (!isCancelled()) {
         emit([{ type: "warning", path: uri, message: msg }]);
       }
@@ -1067,12 +1122,22 @@ export class PostgresEngine {
       orderClause = ` ORDER BY ${quotePostgresIdent(validCol.column)} ${dir}`;
     }
 
-    const safePage = Math.max(0, Math.floor(page));
-    const safeSize = Math.max(1, Math.min(1000, Math.floor(pageSize)));
+    const safeSize = clampFiniteInt(pageSize, 100, 1, 1000);
+    const maxPage = Math.floor(Number.MAX_SAFE_INTEGER / safeSize);
+    const safePage = clampFiniteInt(page, 0, 0, maxPage);
     const offset = safePage * safeSize;
-    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const safeTimeout = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
 
     const pool = this.getPool(params, connectTimeoutMs);
     const client = await this.acquireClient(pool, connectTimeoutMs);
@@ -1107,8 +1172,9 @@ export class PostgresEngine {
 
           let totalRows: number;
           let totalRowsEstimated: boolean;
+          const isEmptyPastStart = pageRawRows.length === 0 && offset > 0;
 
-          if (!hasMore) {
+          if (!hasMore && !isEmptyPastStart) {
             totalRows = offset + pageRawRows.length;
             totalRowsEstimated = false;
             if (!hasWhere) {
@@ -1119,12 +1185,18 @@ export class PostgresEngine {
             totalRowsEstimated = false;
           } else if (tableInfo.estimatedRows > EXACT_COUNT_MAX_ESTIMATE) {
             totalRows = !hasWhere
-              ? Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
-              : offset + pageRawRows.length;
+              ? isEmptyPastStart
+                ? tableInfo.estimatedRows
+                : Math.max(tableInfo.estimatedRows, offset + pageRawRows.length + 1)
+              : isEmptyPastStart
+                ? 0
+                : offset + pageRawRows.length;
             totalRowsEstimated = true;
           } else {
             totalRows = hasWhere
-              ? offset + pageRawRows.length
+              ? isEmptyPastStart
+                ? 0
+                : offset + pageRawRows.length
               : tableInfo.estimatedRows;
             totalRowsEstimated = true;
             try {
@@ -1132,10 +1204,16 @@ export class PostgresEngine {
                 `SELECT COUNT(*)::text AS cnt FROM ${qTable}${whereClause}`,
                 hasWhere ? [whereParam] : []
               );
-              totalRows = Number(cntRes.rows[0]?.cnt ?? totalRows);
-              totalRowsEstimated = false;
-              if (!hasWhere) {
-                tableInfo.exactRowCount = totalRows;
+              const cntRaw = cntRes.rows[0]?.cnt;
+              if (cntRaw !== undefined && cntRaw !== null) {
+                const parsedCnt = Number(cntRaw);
+                if (Number.isFinite(parsedCnt) && parsedCnt >= 0) {
+                  totalRows = parsedCnt;
+                  totalRowsEstimated = false;
+                  if (!hasWhere) {
+                    tableInfo.exactRowCount = totalRows;
+                  }
+                }
               }
             } catch {
               // Keep fallback row count if COUNT(*) times out on large tables.
@@ -1183,9 +1261,18 @@ export class PostgresEngine {
       tableInfo.schema ?? "public",
       tableInfo.rawName ?? tableInfo.name
     );
-    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const safeTimeout = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     const pool = this.getPool(params, connectTimeoutMs);
     const client = await this.acquireClient(pool, connectTimeoutMs);
     const release = this.makeGuardedRelease(client);
@@ -1232,9 +1319,18 @@ export class PostgresEngine {
       throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
     }
 
-    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const safeTimeout = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     const pool = this.getPool(params, connectTimeoutMs);
     const client = await this.acquireClient(pool, connectTimeoutMs);
     const release = this.makeGuardedRelease(client);
@@ -1305,9 +1401,18 @@ export class PostgresEngine {
       );
     }
 
-    const safeTimeout = Math.max(500, Math.floor(timeoutMs));
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const safeTimeout = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
     const pool = this.getPool(params, connectTimeoutMs);
     const client = await this.acquireClient(pool, connectTimeoutMs);
     const release = this.makeGuardedRelease(client);

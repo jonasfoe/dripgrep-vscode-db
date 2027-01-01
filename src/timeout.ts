@@ -5,6 +5,22 @@ export const DEFAULT_CATALOG_TIMEOUT_MS = 15_000;
 export const DEFAULT_QUERY_TIMEOUT_MS = 5_000;
 export const DEFAULT_CANCEL_GRACE_MS = 1_500;
 export const DEFAULT_ROLLBACK_TIMEOUT_MS = 2_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export function clampFiniteInt(
+  value: number,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const num =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.floor(value)
+      : Math.floor(fallback);
+  if (num < min) return min;
+  if (num > max) return max;
+  return num;
+}
 
 export function formatQueryTimeoutError(
   timeoutMs: number,
@@ -64,7 +80,12 @@ export function acquireWithTimeout<T>(
   releaseLate: (conn: T) => void,
   onTimeoutError: () => Error
 ): Promise<T> {
-  const safeMs = Math.max(100, Math.floor(timeoutMs));
+  const safeMs = clampFiniteInt(
+    timeoutMs,
+    DEFAULT_CONNECT_TIMEOUT_MS,
+    100,
+    MAX_TIMEOUT_MS
+  );
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -134,7 +155,7 @@ export async function runWithBoundedRollback(
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           reject(new Error("ROLLBACK timed out"));
-        }, Math.max(50, Math.floor(timeoutMs)));
+        }, clampFiniteInt(timeoutMs, DEFAULT_ROLLBACK_TIMEOUT_MS, 50, MAX_TIMEOUT_MS));
       }),
     ]);
     releaseFn();
@@ -165,7 +186,7 @@ export async function runWithBoundedEnd(
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           reject(new Error("Connection close timed out"));
-        }, Math.max(50, Math.floor(timeoutMs)));
+        }, clampFiniteInt(timeoutMs, 1_500, 50, MAX_TIMEOUT_MS));
       }),
     ]);
   } catch {
@@ -199,6 +220,18 @@ export async function raceWithCancelGrace<T>(opts: {
     requestCancel,
     forceDestroy,
   } = opts;
+  const safeTimeoutMs = clampFiniteInt(
+    timeoutMs,
+    DEFAULT_QUERY_TIMEOUT_MS,
+    1,
+    MAX_TIMEOUT_MS
+  );
+  const safeCancelGraceMs = clampFiniteInt(
+    cancelGraceMs,
+    DEFAULT_CANCEL_GRACE_MS,
+    10,
+    MAX_TIMEOUT_MS
+  );
 
   return new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -233,7 +266,7 @@ export async function raceWithCancelGrace<T>(opts: {
       if (settled || graceTimer) return;
       graceTimer = setTimeout(() => {
         forceFail(reasonErr);
-      }, Math.max(10, Math.floor(cancelGraceMs)));
+      }, safeCancelGraceMs);
 
       let cancelPromise: Promise<boolean>;
       try {
@@ -259,9 +292,9 @@ export async function raceWithCancelGrace<T>(opts: {
       if (settled) return;
       timedOut = true;
       beginCancel(
-        formatQueryTimeoutError(timeoutMs, dialect, undefined, settingName)
+        formatQueryTimeoutError(safeTimeoutMs, dialect, undefined, settingName)
       );
-    }, Math.max(1, Math.floor(timeoutMs)));
+    }, safeTimeoutMs);
 
     let fnPromise: Promise<T>;
     try {
@@ -287,14 +320,14 @@ export async function raceWithCancelGrace<T>(opts: {
         cleanup();
         if (timedOut) {
           reject(
-            formatQueryTimeoutError(timeoutMs, dialect, undefined, settingName)
+            formatQueryTimeoutError(safeTimeoutMs, dialect, undefined, settingName)
           );
           return;
         }
         if (isServerQueryTimeoutError(err, dialect)) {
           const detail = err instanceof Error ? err.message : String(err);
           reject(
-            formatQueryTimeoutError(timeoutMs, dialect, detail, settingName)
+            formatQueryTimeoutError(safeTimeoutMs, dialect, detail, settingName)
           );
           return;
         }

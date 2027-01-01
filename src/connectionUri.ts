@@ -50,7 +50,7 @@ function parseSslParamValue(raw: string): SslMode {
       return "require";
     default:
       throw new Error(
-        `Unsupported TLS mode "${raw.trim()}" in connection URI (expected require, skip-verify, or disable).`
+        "Unsupported TLS mode in connection URI (expected require, skip-verify, or disable)."
       );
   }
 }
@@ -63,6 +63,9 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error("Connection URI must not be empty.");
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("Connection URI must not contain control characters.");
   }
 
   const schemeMatch = SCHEME_RE.exec(trimmed);
@@ -92,6 +95,23 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
   const rawAuthority = authorityEnd >= 0 ? rest.slice(0, authorityEnd) : rest;
   const atIdx = rawAuthority.lastIndexOf("@");
   const rawUserinfo = atIdx >= 0 ? rawAuthority.slice(0, atIdx) : "";
+
+  if (authorityEnd >= 0 && rest[authorityEnd] === "/") {
+    const afterSlash = rest.slice(authorityEnd + 1);
+    const pathEnd = afterSlash.search(/[?#]/);
+    const rawPathSegment =
+      pathEnd >= 0 ? afterSlash.slice(0, pathEnd) : afterSlash;
+    if (rawPathSegment.includes("/")) {
+      throw new Error(
+        "Connection URI database path must not contain nested slashes."
+      );
+    }
+    if (rawPathSegment === "." || rawPathSegment === "..") {
+      throw new Error(
+        "Connection URI database path must not use dot traversal segments."
+      );
+    }
+  }
 
   let url: URL;
   try {
@@ -126,12 +146,18 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
     url.username !== ""
       ? safeDecodeURIComponent(url.username, "username")
       : undefined;
+  if (user !== undefined && user.includes("\0")) {
+    throw new Error("Connection URI username must not contain NUL bytes.");
+  }
 
   let password: string | undefined;
   if (url.password !== "") {
     password = safeDecodeURIComponent(url.password, "password");
   } else if (atIdx >= 0 && rawUserinfo.includes(":")) {
     password = "";
+  }
+  if (password !== undefined && password.includes("\0")) {
+    throw new Error("Connection URI password must not contain NUL bytes.");
   }
 
   const rawDb = url.pathname.startsWith("/")
@@ -143,6 +169,14 @@ export function parseConnectionUri(raw: string): ParsedConnectionUri {
       throw new Error("Connection URI database path must not contain nested slashes.");
     }
     database = safeDecodeURIComponent(rawDb, "database");
+    if (database.includes("\0")) {
+      throw new Error("Connection URI database name must not contain NUL bytes.");
+    }
+    if (database.includes("/") || database === "." || database === "..") {
+      throw new Error(
+        "Connection URI database path must not contain nested slashes or traversal segments."
+      );
+    }
   }
 
   let ssl: SslMode | undefined;

@@ -493,16 +493,22 @@ export function normalizeMysqlUserSqlResults(
   const fieldsAreNested =
     Array.isArray(rawFields) &&
     rawFields.some((f) => f === undefined || Array.isArray(f));
+  const hasOkPacketElement = rawResults.some((item) => isMysqlOkPacket(item));
   const looksMultiStatement =
-    opts.multiStatement &&
-    (fieldsAreNested ||
+    fieldsAreNested ||
+    hasOkPacketElement ||
+    (opts.multiStatement &&
       rawResults.some(
-        (item) => isMysqlOkPacket(item) || (Array.isArray(item) && Array.isArray(rawFields) && rawFields.length === rawResults.length && (fieldsAreNested || item.length === 0))
+        (item) =>
+          Array.isArray(item) &&
+          Array.isArray(rawFields) &&
+          rawFields.length === rawResults.length &&
+          item.length === 0
       ));
 
-  // Distinguish single rowsAsArray result (array of row tuples) from multi-statement array of results.
+  // Distinguish single rowsAsArray result (array of row tuples) from multi-statement / CALL output.
   const isDefinitelySingleRowSet =
-    !opts.multiStatement ||
+    (!opts.multiStatement && !fieldsAreNested && !hasOkPacketElement) ||
     (Array.isArray(rawFields) &&
       rawFields.length > 0 &&
       !Array.isArray(rawFields[0]) &&

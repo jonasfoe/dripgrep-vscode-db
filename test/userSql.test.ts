@@ -132,6 +132,35 @@ describe("user SQL guardrails and normalization", () => {
       truncated: true,
     });
     expect(multi[2]).toMatchObject({ kind: "rows", totalRows: 1 });
+
+    // Two 0-row SELECT results with nested fields under multiStatement: true.
+    const twoEmpty = normalizeMysqlUserSqlResults(
+      [[], []],
+      [[{ name: "a", type: 3 }], [{ name: "b", type: 253 }]],
+      { multiStatement: true, timeMs: 3 }
+    );
+    expect(twoEmpty).toHaveLength(2);
+    expect(twoEmpty[0]).toMatchObject({ kind: "rows", totalRows: 0, columns: [{ name: "a", type: "INT" }] });
+    expect(twoEmpty[1]).toMatchObject({ kind: "rows", totalRows: 0, columns: [{ name: "b", type: "VARCHAR" }] });
+
+    // Single SET @x = 1 OkPacket under multiStatement: true.
+    const singleOkInMulti = normalizeMysqlUserSqlResults(
+      { affectedRows: 0, warningStatus: 0 },
+      undefined,
+      { multiStatement: true, timeMs: 1 }
+    );
+    expect(singleOkInMulti).toHaveLength(1);
+    expect(singleOkInMulti[0]).toMatchObject({ kind: "status", affectedRows: 0 });
+
+    // Stored procedure CALL returning [rows, OkPacket] under multiStatement: false.
+    const callRes = normalizeMysqlUserSqlResults(
+      [[[10, "hi"]], { affectedRows: 0, warningStatus: 0 }],
+      [[{ name: "id", type: 3 }, { name: "msg", type: 253 }], undefined],
+      { multiStatement: false, timeMs: 5 }
+    );
+    expect(callRes).toHaveLength(2);
+    expect(callRes[0]).toMatchObject({ kind: "rows", totalRows: 1 });
+    expect(callRes[1]).toMatchObject({ kind: "status", affectedRows: 0 });
   });
 
   it("normalizes single and multi-statement pg simple-query outputs cleanly", () => {

@@ -609,7 +609,7 @@ for (const kind of ["mysql", "mariadb"]) {
               "SET @@session.transaction_read_only = 0; DELETE FROM Customer WHERE CustomerId = 1;",
               { readOnly: true, multiStatement: true }
             ),
-          /cannot run statements that disable read-only protection/i
+          /Read-Only multi-statement mode does not permit/i
         );
       } finally {
         await engine.disposeAll();
@@ -1012,7 +1012,7 @@ if (shouldRun("postgres")) {
               `SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false); DELETE FROM "Customer" WHERE "CustomerId" = 1;`,
               { readOnly: true, multiStatement: true }
             ),
-          /cannot run statements that disable read-only protection/i
+          /Read-Only multi-statement mode does not permit/i
         );
         await assert.rejects(
           () =>
@@ -1021,7 +1021,7 @@ if (shouldRun("postgres")) {
               `SET "default_transaction_read_only" = off; DELETE FROM "Customer" WHERE "CustomerId" = 1;`,
               { readOnly: true, multiStatement: true }
             ),
-          /cannot run statements that disable read-only protection/i
+          /Read-Only multi-statement mode does not permit/i
         );
       } finally {
         await engine.disposeAll();

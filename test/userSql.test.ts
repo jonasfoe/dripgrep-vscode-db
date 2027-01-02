@@ -19,7 +19,10 @@ vi.mock("mysql2/promise", async (importOriginal) => {
 });
 
 import { ConnectionStore } from "../src/connectionStore";
-import { normalizeUserSqlTimeoutMs } from "../src/engineCommon";
+import {
+  findReadOnlyEscapeReason,
+  normalizeUserSqlTimeoutMs,
+} from "../src/engineCommon";
 import {
   MysqlEngine,
   containsReadOnlyEscape,
@@ -311,14 +314,14 @@ describe("user SQL guardrails and normalization", () => {
         readOnly: true,
         multiStatement: true,
       })
-    ).rejects.toThrow(/cannot run statements that disable read-only protection/i);
+    ).rejects.toThrow(/Read-Only multi-statement mode does not permit/i);
     await expect(
       pg.executeUserSql(
         { ...base, dialect: "postgres", port: 5432 },
         "BEGIN READ WRITE; SELECT 1; COMMIT;",
         { readOnly: true, multiStatement: true }
       )
-    ).rejects.toThrow(/cannot run statements that disable read-only protection/i);
+    ).rejects.toThrow(/Read-Only multi-statement mode does not permit/i);
 
     // Pre-cancelled token rejects immediately before opening a connection.
     await expect(
@@ -438,6 +441,16 @@ describe("user SQL guardrails and normalization", () => {
       expect(containsReadOnlyEscape(cmd, "mysql"), `expected blocked: ${cmd}`).toBe(true);
       expect(containsReadOnlyEscape(cmd, "postgres"), `expected blocked: ${cmd}`).toBe(true);
     }
+
+    // Specific escape reasons surfaced for end users
+    expect(findReadOnlyEscapeReason("CALL my_proc();", "mysql")).toBe("`CALL`");
+    expect(findReadOnlyEscapeReason("PREPARE p FROM 'SELECT 1';", "mysql")).toBe("`PREPARE`");
+    expect(findReadOnlyEscapeReason("SET NAMES gbk;", "mysql")).toBe("`NAMES`");
+    expect(findReadOnlyEscapeReason("SET SESSION transaction_read_only = 0;", "mysql")).toBe("`TRANSACTION_READ_ONLY`");
+    expect(findReadOnlyEscapeReason("BEGIN READ WRITE;", "postgres")).toBe("READ WRITE");
+    expect(findReadOnlyEscapeReason("ALTER SYSTEM SET work_mem = '1MB';", "postgres")).toBe("ALTER SYSTEM");
+    expect(findReadOnlyEscapeReason("/*!50000 SELECT 1 */", "mysql")).toContain("executable comments");
+    expect(findReadOnlyEscapeReason('SET U&"x" = 1;', "postgres")).toContain("Unicode-escaped");
 
     // M4: Repeated '$' in PostgreSQL must be linear (no O(N^2) slicing)
     const t0 = Date.now();

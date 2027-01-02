@@ -21,6 +21,7 @@ import {
   DEFAULT_QUERY_TIMEOUT_MS,
   DEFAULT_USER_SQL_TIMEOUT_MS,
   EXACT_COUNT_MAX_ESTIMATE,
+  findReadOnlyEscapeReason,
   formatMatchValue,
   isReadOnlySql,
   MAX_CACHED_POOLS,
@@ -1703,9 +1704,10 @@ export class MysqlEngine {
     }
     if (opts.readOnly) {
       if (opts.multiStatement) {
-        if (containsReadOnlyEscape(sql, "mysql")) {
+        const escapeReason = findReadOnlyEscapeReason(sql, "mysql");
+        if (escapeReason) {
           throw new Error(
-            "Read-Only mode cannot run statements that disable read-only protection (such as READ WRITE or transaction_read_only). Switch to Read/Write mode if allowed."
+            `Read-Only multi-statement mode does not permit ${escapeReason} (cannot run statements that may disable read-only protection or cause non-transactional side effects). Switch to Read/Write mode if allowed.`
           );
         }
       } else if (!isReadOnlySql(sql, "mysql")) {

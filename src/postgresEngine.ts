@@ -16,11 +16,11 @@ import {
   CATALOG_TTL_MS,
   clampMaxRows,
   connectionSignature,
-  containsReadOnlyEscape,
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
   EXACT_COUNT_MAX_ESTIMATE,
+  findReadOnlyEscapeReason,
   formatMatchValue,
   isReadOnlySql,
   MAX_CACHED_POOLS,
@@ -1604,9 +1604,10 @@ export class PostgresEngine {
     }
     if (opts.readOnly) {
       if (opts.multiStatement) {
-        if (containsReadOnlyEscape(sql, "postgres")) {
+        const escapeReason = findReadOnlyEscapeReason(sql, "postgres");
+        if (escapeReason) {
           throw new Error(
-            "Read-Only mode cannot run statements that disable read-only protection (such as READ WRITE or default_transaction_read_only). Switch to Read/Write mode if allowed."
+            `Read-Only multi-statement mode does not permit ${escapeReason} (cannot run statements that may disable read-only protection or cause non-transactional side effects). Switch to Read/Write mode if allowed.`
           );
         }
       } else if (!isReadOnlySql(sql, "postgres")) {

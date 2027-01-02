@@ -301,10 +301,10 @@ const READ_ONLY_ESCAPE_KEYWORDS = new Set([
  * statements, use Unicode-escaped identifiers, or execute MySQL executable
  * comments, without parsing individual statements.
  */
-export function containsReadOnlyEscape(
+export function findReadOnlyEscapeReason(
   sql: string,
   dialect: DbDialect = "mysql"
-): boolean {
+): string | null {
   let tokens: SqlToken[];
   let hasExecutableComment: boolean;
   let hasUnicodeEscapeIdent: boolean;
@@ -314,19 +314,19 @@ export function containsReadOnlyEscape(
       dialect
     ));
   } catch {
-    return true;
+    return "unterminated or malformed SQL syntax";
   }
   if (dialect === "mysql" && hasExecutableComment) {
-    return true;
+    return "MySQL/MariaDB executable comments (/*! ... */)";
   }
   if (hasUnicodeEscapeIdent) {
-    return true;
+    return 'PostgreSQL Unicode-escaped identifiers (U&"...")';
   }
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.kind !== "word" && tok.kind !== "quoted_ident") continue;
     if (READ_ONLY_ESCAPE_KEYWORDS.has(tok.value)) {
-      return true;
+      return `\`${tok.value}\``;
     }
     if (tok.value === "READ") {
       const next = tokens[i + 1];
@@ -334,7 +334,7 @@ export function containsReadOnlyEscape(
         (next?.kind === "word" || next?.kind === "quoted_ident") &&
         next.value === "WRITE"
       ) {
-        return true;
+        return "READ WRITE";
       }
     }
     if (tok.value === "ALTER") {
@@ -343,11 +343,18 @@ export function containsReadOnlyEscape(
         (next?.kind === "word" || next?.kind === "quoted_ident") &&
         next.value === "SYSTEM"
       ) {
-        return true;
+        return "ALTER SYSTEM";
       }
     }
   }
-  return false;
+  return null;
+}
+
+export function containsReadOnlyEscape(
+  sql: string,
+  dialect: DbDialect = "mysql"
+): boolean {
+  return findReadOnlyEscapeReason(sql, dialect) !== null;
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
+  DEFAULT_USER_SQL_TIMEOUT_MS,
   isReadOnlySql,
   scrubPassword,
   type EngineTimeoutOptions,
@@ -31,11 +32,15 @@ import {
   runWithBoundedRollback,
 } from "./timeout";
 import type {
+  CancellationTokenLike,
   CatalogColumn,
   CatalogInfo,
   CatalogTable,
   DataSearchSourceQuery,
   DbConnectionParams,
+  ExecuteUserSqlOptions,
+  ExecuteUserSqlResult,
+  ExecuteUserSqlResultEntry,
   RemoteColumnInfo,
   RemoteQueryResult,
   RemoteSchemaInfo,
@@ -231,6 +236,63 @@ function buildPgWhereQuery(
     sql: `SELECT ${qCol} AS __val FROM ${qTable} WHERE ${clause} LIMIT $2`,
     values: [value, limit],
   };
+}
+
+const MAX_USER_SQL_TIMEOUT_MS = 600_000;
+
+interface PgResultLike {
+  command?: string;
+  rowCount?: number | null;
+  fields?: readonly FieldDef[];
+  rows?: unknown[];
+}
+
+/**
+ * Normalize `pg` simple-query output (single `QueryArrayResult` or array of results
+ * for multi-statement scripts) into ordered row sets and command status entries.
+ */
+export function normalizePgUserSqlResults(
+  rawResult: unknown,
+  opts: { maxRows?: number; timeMs: number }
+): ExecuteUserSqlResultEntry[] {
+  const list: PgResultLike[] = Array.isArray(rawResult)
+    ? (rawResult as PgResultLike[])
+    : rawResult && typeof rawResult === "object"
+      ? [rawResult as PgResultLike]
+      : [];
+
+  const entries: ExecuteUserSqlResultEntry[] = [];
+  for (const res of list) {
+    const fields = Array.isArray(res.fields) ? res.fields : [];
+    const rows = Array.isArray(res.rows) ? res.rows : [];
+    if (fields.length > 0) {
+      const truncated = opts.maxRows !== undefined && rows.length > opts.maxRows;
+      const sliced = truncated ? rows.slice(0, opts.maxRows) : rows;
+      const sanitized = sliced.map((r) =>
+        Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
+      );
+      entries.push({
+        kind: "rows",
+        columns: extractColumns(fields),
+        rows: sanitized,
+        totalRows: sanitized.length,
+        ...(truncated ? { truncated: true } : {}),
+        timeMs: opts.timeMs,
+      });
+    } else {
+      const affectedRows =
+        typeof res.rowCount === "number" && Number.isFinite(res.rowCount)
+          ? res.rowCount
+          : 0;
+      entries.push({
+        kind: "status",
+        command: (res.command || "OK").toUpperCase(),
+        affectedRows,
+        timeMs: opts.timeMs,
+      });
+    }
+  }
+  return entries;
 }
 
 export class PostgresEngine {
@@ -1458,6 +1520,145 @@ export class PostgresEngine {
         () => release(false),
         tainted
       );
+    }
+  }
+
+  /**
+   * Dedicated, non-pooled user SQL execution path for `.sql` editors.
+   * Always closes the client on exit so session state, temp tables, or
+   * read/write settings never leak into the shared read-only pool.
+   */
+  public async executeUserSql(
+    params: DbConnectionParams,
+    sql: string,
+    opts: ExecuteUserSqlOptions,
+    engineOpts?: EngineTimeoutOptions,
+    token?: CancellationTokenLike
+  ): Promise<ExecuteUserSqlResult> {
+    if (!opts.readOnly && params.allowWrite !== true) {
+      throw new Error(
+        `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
+      );
+    }
+    if (opts.readOnly && !opts.multiStatement && !isReadOnlySql(sql, "postgres")) {
+      throw new Error(
+        "Read-Only mode only permits SELECT, WITH, SHOW, EXPLAIN, or VALUES. Switch to Read/Write (if allowed) or Multi-statement mode."
+      );
+    }
+
+    const connectTimeoutMs = clampFiniteInt(
+      engineOpts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
+    const rawTimeout =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+        ? Math.floor(opts.timeoutMs)
+        : DEFAULT_USER_SQL_TIMEOUT_MS;
+    const effectiveTimeoutMs =
+      rawTimeout <= 0 ? 0 : Math.max(500, Math.min(rawTimeout, MAX_USER_SQL_TIMEOUT_MS));
+
+    const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
+    const client = new Client({
+      host: params.host,
+      port: params.port,
+      database: params.database,
+      user: params.user,
+      password: params.password,
+      ...pgTls,
+      connectionTimeoutMillis: connectTimeoutMs,
+      ...(opts.readOnly ? { options: "-c default_transaction_read_only=on" } : {}),
+      types: CUSTOM_PG_TYPES,
+    });
+    client.on("error", () => {
+      // Prevent unhandled 'error' events from crashing the extension host.
+    });
+
+    let cancelSub: { dispose(): void } | undefined;
+    let ended = false;
+    const endOnce = () => {
+      if (ended) return;
+      ended = true;
+      void runWithBoundedEnd(
+        () => client.end(),
+        () => {
+          try {
+            (
+              client as unknown as {
+                connection?: { stream?: { destroy?: () => void } };
+              }
+            ).connection?.stream?.destroy?.();
+          } catch {
+            // ignore stream destroy errors
+          }
+        },
+        1000
+      ).catch(() => {});
+    };
+
+    const start = performance.now();
+    try {
+      await client.connect();
+      const pid = (client as unknown as { processID?: number | null }).processID;
+      const backendPid = typeof pid === "number" && pid > 0 ? pid : undefined;
+
+      if (token) {
+        if (token.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const pool = this.getPool(params, connectTimeoutMs);
+        cancelSub = token.onCancellationRequested(() => {
+          void this.cancelBackend(pool, backendPid).finally(endOnce);
+        });
+      }
+
+      const execute = async (): Promise<ExecuteUserSqlResult> => {
+        if (effectiveTimeoutMs > 0) {
+          await client.query(`SET statement_timeout = ${effectiveTimeoutMs}`);
+        }
+        if (token?.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const qStart = performance.now();
+        // Omit `values` when multiStatement is true to use PostgreSQL simple query protocol verbatim.
+        const raw = opts.multiStatement
+          ? await client.query({ text: sql, rowMode: "array" })
+          : await client.query({ text: sql, values: [], rowMode: "array" });
+        if (token?.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const qMs = Math.round(performance.now() - qStart);
+        const entries = normalizePgUserSqlResults(raw, {
+          maxRows: opts.maxRows,
+          timeMs: qMs,
+        });
+        return {
+          entries,
+          totalTimeMs: Math.round(performance.now() - start),
+        };
+      };
+
+      if (effectiveTimeoutMs > 0) {
+        const pool = this.getPool(params, connectTimeoutMs);
+        return await raceWithCancelGrace({
+          fn: execute,
+          timeoutMs: effectiveTimeoutMs + 500,
+          dialect: "postgres",
+          requestCancel: () => this.cancelBackend(pool, backendPid),
+          forceDestroy: endOnce,
+        });
+      }
+      return await execute();
+    } catch (err: unknown) {
+      if (token?.isCancellationRequested) {
+        throw new Error("SQL execution cancelled.");
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    } finally {
+      cancelSub?.dispose();
+      endOnce();
     }
   }
 }

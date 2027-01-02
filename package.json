@@ -188,6 +188,14 @@
           "maximum": 300000,
           "description": "Statement execution timeout in milliseconds for live database queries (MySQL MAX_EXECUTION_TIME / PostgreSQL statement_timeout)."
         },
+        "dripgrepDb.userSqlTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "default": 60000,
+          "minimum": 0,
+          "maximum": 600000,
+          "description": "Timeout in milliseconds for interactive .sql file execution via DripView (0 disables the timeout)."
+        },
         "dripgrepDb.indexedColumnsOnly": {
           "type": "boolean",
           "scope": "application",

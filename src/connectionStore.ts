@@ -70,6 +70,9 @@ function sanitizeConnectionMetadata(
   if (typeof meta.sslCertSummary === "string") {
     clean.sslCertSummary = meta.sslCertSummary;
   }
+  if (meta.allowWrite === true) {
+    clean.allowWrite = true;
+  }
   return clean;
 }
 

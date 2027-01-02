@@ -63,8 +63,12 @@ export class ConnectionsTreeProvider
       );
       item.id = `conn:${node.conn.id}`;
       item.contextValue = "connection";
-      item.description = `${node.conn.user}@${node.conn.host}:${node.conn.port}/${node.conn.database}`;
-      item.tooltip = `${dialectLabel(node.conn.dialect)} (${item.description}) · ${formatTlsBadge(node.conn)}`;
+      const endpoint = `${node.conn.user}@${node.conn.host}:${node.conn.port}/${node.conn.database}`;
+      const accessBadge = node.conn.allowWrite
+        ? "Access: Read/Write (.sql Runner)"
+        : "Access: Read-Only";
+      item.description = node.conn.allowWrite ? `${endpoint} · RW` : endpoint;
+      item.tooltip = `${dialectLabel(node.conn.dialect)} (${endpoint}) · ${formatTlsBadge(node.conn)} · ${accessBadge}`;
       item.iconPath = new vscode.ThemeIcon("database");
       return item;
     }

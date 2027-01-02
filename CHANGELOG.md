@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Dedicated `.sql` execution endpoint (`executeUserSql`) & per-connection write guard:** Added an explicit `executeUserSql` method on `dataConnectionProvider` v1 using isolated, non-pooled connections (destroyed immediately after use so `multipleStatements: true`, session variables, temp tables, or writes never leak into the shared read-only pool), cooperative cancellation (`KILL QUERY` / `pg_cancel_backend`), a dedicated `dripgrepDb.userSqlTimeoutMs` setting (default `60000` ms; `0` disables timeout), opt-in per-connection Write Access (`allowWrite`, default off; prompted during **Add Database Connection**, shown as `· RW` in the Connections tree/picker, and managed from the unified **Edit Connection** / **Manage Connections** menu while DripGrep search, browsing, and AI tools stay strictly read-only), and MySQL `EXPLAIN FORMAT=JSON|TREE` in read-only mode.
+
 ### Changed
 - **Unified connection management menu:** `Edit Connection` (including the DripDB Connections tree right-click menu) and `Manage Connections` now share a single per-connection menu showing current connection details, TLS/SSL mode, password rotation, and actions.
 

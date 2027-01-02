@@ -12,11 +12,15 @@ import {
   type ColumnValueKind,
 } from "./glob";
 import type {
+  CancellationTokenLike,
   CatalogColumn,
   CatalogInfo,
   CatalogTable,
   DataSearchSourceQuery,
   DbDialect,
+  ExecuteUserSqlOptions,
+  ExecuteUserSqlResult,
+  ExecuteUserSqlResultEntry,
   MysqlConnectionParams,
   RemoteColumnInfo,
   RemoteQueryResult,
@@ -38,6 +42,9 @@ import {
   runWithBoundedRollback,
 } from "./timeout";
 import { buildMysqlTlsOptions } from "./tls";
+
+export const DEFAULT_USER_SQL_TIMEOUT_MS = 60_000;
+const MAX_USER_SQL_TIMEOUT_MS = 600_000;
 
 export {
   DEFAULT_CATALOG_TIMEOUT_MS,
@@ -317,6 +324,17 @@ export function isReadOnlySql(
     if (maybeAnalyze?.kind === "word" && maybeAnalyze.value === "ANALYZE") {
       idx++;
     }
+    const maybeFormat = effective[idx];
+    if (
+      dialect === "mysql" &&
+      maybeFormat?.kind === "word" &&
+      maybeFormat.value === "FORMAT"
+    ) {
+      idx++;
+      // Optional '=' (tokenized as 'other') and format name (JSON/TREE/TRADITIONAL).
+      if (effective[idx]?.kind === "other") idx++;
+      if (effective[idx]?.kind === "word") idx++;
+    }
     const maybeOpen = effective[idx];
     if (maybeOpen?.kind === "paren" && maybeOpen.value === "(") {
       let depth = 1;
@@ -387,6 +405,136 @@ function buildMysqlWhereClause(
     clause: `${qCol} ${op} ?${escapeClause}`,
     values: [param],
   };
+}
+
+function isMysqlOkPacket(value: unknown): value is Record<string, unknown> {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    "affectedRows" in (value as Record<string, unknown>)
+  );
+}
+
+function normalizeSingleMysqlPacket(
+  packet: Record<string, unknown>,
+  timeMs: number
+): ExecuteUserSqlResultEntry {
+  const affectedRows = Number(packet.affectedRows ?? 0);
+  const rawInsertId = packet.insertId;
+  const insertId =
+    typeof rawInsertId === "number" && rawInsertId > 0
+      ? rawInsertId
+      : typeof rawInsertId === "bigint" && rawInsertId > 0n
+        ? rawInsertId.toString()
+        : typeof rawInsertId === "string" && rawInsertId !== "0" && rawInsertId.length > 0
+          ? rawInsertId
+          : undefined;
+  const changedRows =
+    typeof packet.changedRows === "number" ? packet.changedRows : undefined;
+  const info =
+    typeof packet.info === "string" && packet.info.trim().length > 0
+      ? packet.info.trim()
+      : undefined;
+  const warningCount =
+    typeof packet.warningStatus === "number"
+      ? packet.warningStatus
+      : undefined;
+  return {
+    kind: "status",
+    command: "OK",
+    affectedRows: Number.isFinite(affectedRows) ? affectedRows : 0,
+    ...(insertId !== undefined ? { insertId } : {}),
+    ...(changedRows !== undefined ? { changedRows } : {}),
+    ...(info !== undefined ? { info } : {}),
+    ...(warningCount !== undefined ? { warningCount } : {}),
+    timeMs,
+  };
+}
+
+function normalizeSingleMysqlRowSet(
+  rows: unknown[],
+  fields: unknown,
+  opts: { maxRows?: number; timeMs: number }
+): ExecuteUserSqlResultEntry {
+  const fieldArr = Array.isArray(fields) ? (fields as mysql.FieldPacket[]) : [];
+  const limit = opts.maxRows;
+  const truncated = limit !== undefined && rows.length > limit;
+  const sliced = truncated ? rows.slice(0, limit) : rows;
+  const sanitized = sliced.map((r) =>
+    Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
+  );
+  return {
+    kind: "rows",
+    columns: extractColumns(fieldArr),
+    rows: sanitized,
+    totalRows: sanitized.length,
+    ...(truncated ? { truncated: true } : {}),
+    timeMs: opts.timeMs,
+  };
+}
+
+/**
+ * Normalize `mysql2` query output (single statement or `multipleStatements: true`)
+ * into an ordered array of tabular row sets and DML/DDL status packets.
+ */
+export function normalizeMysqlUserSqlResults(
+  rawResults: unknown,
+  rawFields: unknown,
+  opts: { multiStatement: boolean; maxRows?: number; timeMs: number }
+): ExecuteUserSqlResultEntry[] {
+  if (isMysqlOkPacket(rawResults)) {
+    return [normalizeSingleMysqlPacket(rawResults, opts.timeMs)];
+  }
+  if (!Array.isArray(rawResults)) {
+    return [];
+  }
+
+  const fieldsAreNested =
+    Array.isArray(rawFields) &&
+    rawFields.some((f) => f === undefined || Array.isArray(f));
+  const looksMultiStatement =
+    opts.multiStatement &&
+    (fieldsAreNested ||
+      rawResults.some(
+        (item) => isMysqlOkPacket(item) || (Array.isArray(item) && Array.isArray(rawFields) && rawFields.length === rawResults.length && (fieldsAreNested || item.length === 0))
+      ));
+
+  // Distinguish single rowsAsArray result (array of row tuples) from multi-statement array of results.
+  const isDefinitelySingleRowSet =
+    !opts.multiStatement ||
+    (Array.isArray(rawFields) &&
+      rawFields.length > 0 &&
+      !Array.isArray(rawFields[0]) &&
+      typeof rawFields[0] === "object" &&
+      rawFields[0] !== null &&
+      "name" in (rawFields[0] as Record<string, unknown>));
+
+  if (isDefinitelySingleRowSet || !looksMultiStatement) {
+    return [
+      normalizeSingleMysqlRowSet(rawResults, rawFields, {
+        maxRows: opts.maxRows,
+        timeMs: opts.timeMs,
+      }),
+    ];
+  }
+
+  const fieldList = Array.isArray(rawFields) ? rawFields : [];
+  const entries: ExecuteUserSqlResultEntry[] = [];
+  for (let i = 0; i < rawResults.length; i++) {
+    const item = rawResults[i];
+    if (isMysqlOkPacket(item)) {
+      entries.push(normalizeSingleMysqlPacket(item, opts.timeMs));
+    } else if (Array.isArray(item)) {
+      entries.push(
+        normalizeSingleMysqlRowSet(item, fieldList[i], {
+          maxRows: opts.maxRows,
+          timeMs: opts.timeMs,
+        })
+      );
+    }
+  }
+  return entries;
 }
 
 export class MysqlEngine {
@@ -1587,6 +1735,187 @@ export class MysqlEngine {
         },
         tainted
       );
+    }
+  }
+
+  /**
+   * Dedicated, non-pooled user SQL execution path for `.sql` editors.
+   * Always destroys the connection on exit so `multipleStatements: true`,
+   * session variables, temp tables, or `transaction_read_only = 0` never leak
+   * into the shared read-only pool.
+   */
+  public async executeUserSql(
+    params: MysqlConnectionParams,
+    sql: string,
+    opts: ExecuteUserSqlOptions,
+    engineOpts?: EngineTimeoutOptions,
+    token?: CancellationTokenLike
+  ): Promise<ExecuteUserSqlResult> {
+    if (!opts.readOnly && params.allowWrite !== true) {
+      throw new Error(
+        `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
+      );
+    }
+    if (opts.readOnly && !opts.multiStatement && !isReadOnlySql(sql, "mysql")) {
+      throw new Error(
+        "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or plan-only EXPLAIN. Switch to Read/Write (if allowed) or Multi-statement mode."
+      );
+    }
+
+    const connectTimeoutMs = clampFiniteInt(
+      engineOpts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
+    const rawTimeout =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+        ? Math.floor(opts.timeoutMs)
+        : DEFAULT_USER_SQL_TIMEOUT_MS;
+    const effectiveTimeoutMs =
+      rawTimeout <= 0 ? 0 : Math.max(500, Math.min(rawTimeout, MAX_USER_SQL_TIMEOUT_MS));
+
+    let conn: mysql.Connection | null = null;
+    let cancelSub: { dispose(): void } | undefined;
+    let destroyed = false;
+    const destroyOnce = () => {
+      if (destroyed) return;
+      destroyed = true;
+      try {
+        conn?.destroy();
+      } catch {
+        // ignore destroy errors
+      }
+    };
+
+    const start = performance.now();
+    try {
+      conn = await acquireWithTimeout(
+        () =>
+          mysql.createConnection({
+            host: params.host,
+            port: params.port,
+            database: params.database,
+            user: params.user,
+            password: params.password,
+            ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
+            ...(params.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+            connectTimeout: connectTimeoutMs,
+            multipleStatements: Boolean(opts.multiStatement),
+            dateStrings: true,
+            supportBigNumbers: true,
+          } as mysql.ConnectionOptions),
+        connectTimeoutMs,
+        (c) => {
+          try {
+            c.destroy();
+          } catch {
+            // ignore
+          }
+        },
+        () =>
+          formatConnectTimeoutError(
+            connectTimeoutMs,
+            "mysql",
+            "opening dedicated SQL connection"
+          )
+      );
+      conn.on?.("error", () => {
+        // Prevent unhandled 'error' events from crashing the extension host.
+      });
+
+      const pool = this.getPool(params, connectTimeoutMs);
+      if (token) {
+        if (token.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const threadId = conn.threadId;
+        cancelSub = token.onCancellationRequested(() => {
+          void this.cancelConnection(pool, threadId).finally(destroyOnce);
+        });
+      }
+
+      const execute = async (): Promise<ExecuteUserSqlResult> => {
+        let isMariaDb = this.serverFlavors.get(params.id);
+        if (isMariaDb === undefined) {
+          try {
+            const [verRows] = await conn!.query<mysql.RowDataPacket[]>(
+              "SELECT VERSION() AS ver"
+            );
+            isMariaDb = isMariaDbVersion(String(verRows[0]?.ver ?? ""));
+            this.serverFlavors.set(params.id, isMariaDb);
+          } catch {
+            isMariaDb = false;
+          }
+        }
+
+        if (effectiveTimeoutMs > 0) {
+          try {
+            if (isMariaDb) {
+              const seconds = Number((effectiveTimeoutMs / 1000).toFixed(3));
+              await conn!.query(`SET SESSION max_statement_time = ${seconds}`);
+            } else {
+              await conn!.query(
+                `SET SESSION max_execution_time = ${effectiveTimeoutMs}`
+              );
+            }
+          } catch {
+            // Ignore on older servers lacking session timeout variable.
+          }
+        }
+
+        if (opts.readOnly) {
+          try {
+            await conn!.query("SET SESSION transaction_read_only = 1");
+          } catch {
+            // Ignore on legacy servers lacking transaction_read_only.
+          }
+        }
+
+        if (token?.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const qStart = performance.now();
+        const [rawResults, rawFields] = await conn!.query({
+          sql,
+          rowsAsArray: true,
+        });
+        if (token?.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        const qMs = Math.round(performance.now() - qStart);
+        const entries = normalizeMysqlUserSqlResults(rawResults, rawFields, {
+          multiStatement: Boolean(opts.multiStatement),
+          maxRows: opts.maxRows,
+          timeMs: qMs,
+        });
+        return {
+          entries,
+          totalTimeMs: Math.round(performance.now() - start),
+        };
+      };
+
+      if (effectiveTimeoutMs > 0) {
+        const poolForCancel = this.getPool(params, connectTimeoutMs);
+        const threadId = conn.threadId;
+        return await raceWithCancelGrace({
+          fn: execute,
+          timeoutMs: effectiveTimeoutMs + 500,
+          dialect: "mysql",
+          requestCancel: () => this.cancelConnection(poolForCancel, threadId),
+          forceDestroy: destroyOnce,
+        });
+      }
+      return await execute();
+    } catch (err: unknown) {
+      if (token?.isCancellationRequested) {
+        throw new Error("SQL execution cancelled.");
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    } finally {
+      cancelSub?.dispose();
+      destroyOnce();
     }
   }
 }

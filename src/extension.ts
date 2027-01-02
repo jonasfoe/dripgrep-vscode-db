@@ -17,6 +17,7 @@ import {
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
+  DEFAULT_USER_SQL_TIMEOUT_MS,
   MysqlEngine,
   type SearchEngineOptions,
 } from "./mysqlEngine";
@@ -40,7 +41,7 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
-function getEngineOptions(): SearchEngineOptions {
+function getEngineOptions(): SearchEngineOptions & { userSqlTimeoutMs: number } {
   const cfg = vscode.workspace.getConfiguration("dripgrepDb");
   const globalOrDefault = <T>(key: string, fallback: T): T =>
     cfg.inspect<T>(key)?.globalValue ?? fallback;
@@ -62,6 +63,12 @@ function getEngineOptions(): SearchEngineOptions {
       DEFAULT_QUERY_TIMEOUT_MS,
       500,
       300000
+    ),
+    userSqlTimeoutMs: clampNumber(
+      globalOrDefault<number>("userSqlTimeoutMs", DEFAULT_USER_SQL_TIMEOUT_MS),
+      DEFAULT_USER_SQL_TIMEOUT_MS,
+      0,
+      600000
     ),
     indexedColumnsOnly: globalOrDefault<boolean>("indexedColumnsOnly", false),
     maxUnindexedTableRows: globalOrDefault<number>("maxUnindexedTableRows", 500000),
@@ -329,6 +336,29 @@ async function promptAddConnection(
     if (!tlsChoice) return undefined;
   }
 
+  const writeAccessPick = await vscode.window.showQuickPick(
+    [
+      {
+        label: "$(lock) Read-Only (Recommended)",
+        description: "Safe default — blocks DML/DDL writes everywhere",
+        allowWrite: false,
+      },
+      {
+        label: "$(warning) Allow Write Access for .sql Runner",
+        description:
+          "Lets DripView .sql files opt into Read/Write mode (DripGrep search, browsing & AI stay read-only)",
+        allowWrite: true,
+      },
+    ],
+    {
+      title: `Add ${label} Connection: Write Access for .sql Runner`,
+      placeHolder:
+        "Choose whether DripView .sql files may switch to Read/Write on this connection",
+      ignoreFocusOut: true,
+    }
+  );
+  if (!writeAccessPick) return undefined;
+
   const defaultName = `${database} (${host})`;
   const summaryPrompt =
     dialectPick.mode === "uri"
@@ -359,6 +389,7 @@ async function promptAddConnection(
         }
       : {}),
     defaultEnabled: true,
+    ...(writeAccessPick.allowWrite ? { allowWrite: true } : {}),
   };
 
   const params: DbConnectionParams = {
@@ -421,12 +452,37 @@ async function pickConnection(
   const picked = await vscode.window.showQuickPick(
     conns.map((c) => ({
       label: `$(database) ${c.name}`,
-      description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}`,
+      description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}${c.allowWrite ? " · RW" : ""}`,
       conn: c,
     })),
     { title, placeHolder }
   );
   return picked?.conn;
+}
+
+async function promptToggleWriteAccess(
+  conn: ConnectionMetadata,
+  store: ConnectionStore
+): Promise<void> {
+  const nextAllowWrite = !conn.allowWrite;
+  if (nextAllowWrite) {
+    const confirm = await vscode.window.showWarningMessage(
+      `Enable Write Access for "${conn.name}"?\n\nThis allows explicit human-triggered .sql file executions in DripView to switch to Read/Write mode. DripGrep search, table browsing, and /dripview AI tools remain strictly read-only.`,
+      { modal: true },
+      "Enable Write Access"
+    );
+    if (confirm !== "Enable Write Access") return;
+  }
+  const updatedMeta: ConnectionMetadata = {
+    ...conn,
+    ...(nextAllowWrite ? { allowWrite: true } : { allowWrite: false }),
+  };
+  await store.save(updatedMeta);
+  void vscode.window.showInformationMessage(
+    nextAllowWrite
+      ? `${conn.name}: Write Access enabled for .sql Runner.`
+      : `${conn.name}: Write Access disabled (Read-Only).`
+  );
 }
 
 async function promptConfigureTls(
@@ -693,6 +749,7 @@ async function promptManageSingleConnection(
 
   type MenuAction =
     | "editDetails"
+    | "writeAccess"
     | "tls"
     | "password"
     | "open"
@@ -706,6 +763,13 @@ async function promptManageSingleConnection(
       label: "$(edit) Edit Connection Details…",
       description: `${endpoint} · Default search: ${conn.defaultEnabled ? "On" : "Off"}`,
       id: "editDetails",
+    },
+    {
+      label: `$(${conn.allowWrite ? "warning" : "lock"}) Write Access for .sql Runner`,
+      description: conn.allowWrite
+        ? "Enabled (Read/Write allowed in DripView .sql) — click to disable"
+        : "Read-Only (default) — click to enable",
+      id: "writeAccess",
     },
     {
       label: "$(shield) TLS / SSL Mode",
@@ -733,6 +797,9 @@ async function promptManageSingleConnection(
   switch (actionPick.id) {
     case "editDetails":
       await promptEditConnectionDetails(conn, store, mysqlEngine, postgresEngine);
+      break;
+    case "writeAccess":
+      await promptToggleWriteAccess(conn, store);
       break;
     case "tls":
       await promptConfigureTls(conn, store, mysqlEngine, postgresEngine);
@@ -808,12 +875,12 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       > = [
         {
           label: "$(add) Add Database Connection...",
-          description: "Configure a new read-only MySQL or PostgreSQL connection",
+          description: "Configure a new MySQL or PostgreSQL connection",
           action: "add",
         },
         ...conns.map((c) => ({
           label: `$(database) ${c.name}`,
-          description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}`,
+          description: `${dialectLabel(c.dialect)} · ${c.user}@${c.host}:${c.port}/${c.database}${c.allowWrite ? " · RW" : ""}`,
           action: "conn" as const,
           conn: c,
         })),
@@ -1001,6 +1068,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         detail: `${c.user}@${c.host}:${c.port}/${c.database}`,
         format: c.dialect,
         defaultEnabled: c.defaultEnabled,
+        ...(c.allowWrite === true ? { allowWrite: true } : {}),
       }));
     },
 
@@ -1122,6 +1190,34 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         mysqlEngine,
         postgresEngine
       ).runReadOnlyQuery(params, sql, opts.queryTimeoutMs, opts);
+    },
+
+    async executeUserSql(uri, sql, userOpts, token) {
+      const parsed = parseDripDbUri(uri);
+      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
+      const params = await store.getWithSecret(parsed.id);
+      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      if (!userOpts.readOnly && params.allowWrite !== true) {
+        throw new Error(
+          `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
+        );
+      }
+      const engineOpts = getEngineOptions();
+      const timeoutMs =
+        userOpts.timeoutMs !== undefined
+          ? userOpts.timeoutMs
+          : engineOpts.userSqlTimeoutMs;
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).executeUserSql(
+        params,
+        sql,
+        { ...userOpts, timeoutMs },
+        engineOpts,
+        token
+      );
     },
   };
 

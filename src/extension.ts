@@ -1073,20 +1073,20 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.setDefaultDatabase",
     async (node?: DbTreeNode) => {
       if (!node || node.kind !== "database") return;
-      const latest = store.get(node.conn.id) ?? node.conn;
+      const latest = store.get(node.conn.id);
+      if (!latest || node.database === latest.database) return;
       const remaining = (latest.extraSearchDatabases ?? []).filter(
         (d) => d !== node.database
       );
       const { extraSearchDatabases: _prev, ...rest } = latest;
+      await engineFor(latest.dialect, mysqlEngine, postgresEngine).closePool(
+        latest.id
+      );
       await store.save({
         ...rest,
         database: node.database,
         ...(remaining.length > 0 ? { extraSearchDatabases: remaining } : {}),
       });
-      await engineFor(latest.dialect, mysqlEngine, postgresEngine).closePool(
-        latest.id
-      );
-      treeProvider.refresh();
     }
   );
 
@@ -1107,11 +1107,16 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.removeFromSearch",
     async (node?: DbTreeNode) => {
       if (!node || node.kind !== "database" || node.isDefault) return;
-      const latest = store.get(node.conn.id) ?? node.conn;
+      const latest = store.get(node.conn.id);
+      if (!latest) return;
       const remaining = (latest.extraSearchDatabases ?? []).filter(
         (d) => d !== node.database
       );
       const { extraSearchDatabases: _prev, ...rest } = latest;
+      await engineFor(latest.dialect, mysqlEngine, postgresEngine).closePool(
+        latest.id,
+        node.database
+      );
       await store.save({
         ...rest,
         ...(remaining.length > 0 ? { extraSearchDatabases: remaining } : {}),
@@ -1232,7 +1237,9 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     const parsed = parseDripDbUri(uri);
     if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
     const params = await store.getWithSecret(parsed.id);
-    if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+    if (!params || params.dialect !== parsed.dialect) {
+      throw new Error(`Connection '${parsed.id}' not found.`);
+    }
     if (parsed.database) {
       return { ...params, database: parsed.database };
     }
@@ -1341,7 +1348,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         trustedList: Array.isArray(trusted) ? trusted : [],
         loadParams: async () => {
           const base = await store.getWithSecret(parsed.id);
-          if (!base) return null;
+          if (!base || base.dialect !== parsed.dialect) return null;
           return parsed.database && parsed.database !== base.database
             ? {
                 ...base,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import * as fc from "fast-check";
 
-import { formatDripDbUri, globToRegExp, matchesGlob, parseDripDbUri, quoteMysqlIdent, quotePostgresIdent } from "../src/glob";
+import { formatDripDbUri, globToRegExp, isValidDatabaseSegment, matchesGlob, parseDripDbUri, quoteMysqlIdent, quotePostgresIdent } from "../src/glob";
 import { isReadOnlySql } from "../src/mysqlEngine";
 import { tokenizeSql } from "../src/sqlTokenizer";
 const RUNS = 200;
@@ -148,6 +148,7 @@ test("glob: formatDripDbUri / parseDripDbUri round-trips arbitrary ids", () => {
     fc.property(
       fc.constantFrom("mysql", "postgres"),
       fc.string({ minLength: 1, maxLength: 60 }).filter((s) => {
+        if (!isValidDatabaseSegment(s)) return false;
         // Skip lone UTF-16 surrogates (encodeURIComponent throws URIError)
         try {
           encodeURIComponent(s);

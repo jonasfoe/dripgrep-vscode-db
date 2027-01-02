@@ -260,6 +260,7 @@ const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
   "PREPARE",
   "EXECUTE",
   "DEALLOCATE",
+  "SET_CONFIG",
 ]);
 
 /**
@@ -467,7 +468,10 @@ function normalizeSingleMysqlRowSet(
   opts: { maxRows?: number; timeMs: number }
 ): ExecuteUserSqlResultEntry {
   const fieldArr = Array.isArray(fields) ? (fields as mysql.FieldPacket[]) : [];
-  const limit = opts.maxRows;
+  const limit =
+    typeof opts.maxRows === "number" && Number.isFinite(opts.maxRows)
+      ? Math.max(1, Math.floor(opts.maxRows))
+      : undefined;
   const truncated = limit !== undefined && rows.length > limit;
   const sliced = truncated ? rows.slice(0, limit) : rows;
   const sanitized = sliced.map((r) =>
@@ -552,6 +556,8 @@ export function normalizeMysqlUserSqlResults(
   return entries;
 }
 
+const MAX_CACHED_POOLS = 16;
+
 export class MysqlEngine {
   private readonly pools = new Map<string, PoolEntry>();
   private readonly catalogs = new Map<string, CatalogInfo>();
@@ -572,6 +578,8 @@ export class MysqlEngine {
     const key = poolCacheKey(params.id, params.database);
     const existing = this.pools.get(key);
     if (existing && existing.signature === sig) {
+      this.pools.delete(key);
+      this.pools.set(key, existing);
       return existing.pool;
     }
     if (existing) {
@@ -579,6 +587,18 @@ export class MysqlEngine {
       this.pools.delete(key);
       this.catalogs.delete(key);
       this.inFlightCatalogs.delete(key);
+      this.serverFlavors.delete(params.id);
+    }
+    while (this.pools.size >= MAX_CACHED_POOLS) {
+      const oldestKey = this.pools.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.pools.get(oldestKey);
+      this.pools.delete(oldestKey);
+      this.catalogs.delete(oldestKey);
+      this.inFlightCatalogs.delete(oldestKey);
+      if (oldest) {
+        void oldest.pool.end().catch(() => {});
+      }
     }
 
     const pool = mysql.createPool({
@@ -906,8 +926,30 @@ export class MysqlEngine {
       MAX_TIMEOUT_MS
     );
     const pool = this.getPool(params, connectTimeoutMs);
-    const sql =
-      "SELECT SCHEMA_NAME AS name FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') ORDER BY SCHEMA_NAME";
+    let isMariaDb = this.serverFlavors.get(params.id);
+    if (isMariaDb === undefined) {
+      try {
+        const [verRows] = await this.runManagedPoolQuery<
+          [mysql.RowDataPacket[], unknown]
+        >(
+          pool,
+          "SELECT VERSION() AS ver",
+          [],
+          catalogTimeoutMs,
+          connectTimeoutMs,
+          "dripgrepDb.catalogTimeoutMs"
+        );
+        isMariaDb = isMariaDbVersion(String(verRows[0]?.ver ?? ""));
+        this.serverFlavors.set(params.id, isMariaDb);
+      } catch {
+        isMariaDb = false;
+      }
+    }
+    const sql = buildTimedSelectSql(
+      "SELECT SCHEMA_NAME AS name FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') ORDER BY SCHEMA_NAME",
+      catalogTimeoutMs,
+      isMariaDb
+    );
     const [rows] = await this.runManagedPoolQuery<[mysql.RowDataPacket[], unknown]>(
       pool,
       sql,
@@ -1842,10 +1884,18 @@ export class MysqlEngine {
         `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
       );
     }
-    if (opts.readOnly && !opts.multiStatement && !isReadOnlySql(sql, "mysql")) {
+    if (opts.readOnly && opts.multiStatement) {
       throw new Error(
-        "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or plan-only EXPLAIN. Switch to Read/Write (if allowed) or Multi-statement mode."
+        "Multi-statement execution on native MySQL requires Read/Write mode. Enable Write Access for this connection in DripDB and switch to Read/Write, or run a single statement."
       );
+    }
+    if (opts.readOnly && !isReadOnlySql(sql, "mysql")) {
+      throw new Error(
+        "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or read-only EXPLAIN. Enable Read/Write mode (if allowed) to run modifying statements."
+      );
+    }
+    if (token?.isCancellationRequested) {
+      throw new Error("SQL execution cancelled.");
     }
 
     const connectTimeoutMs = clampFiniteInt(
@@ -1910,14 +1960,14 @@ export class MysqlEngine {
         // Prevent unhandled 'error' events from crashing the extension host.
       });
 
-      const pool = this.getPool(params, connectTimeoutMs);
       if (token) {
         if (token.isCancellationRequested) {
           throw new Error("SQL execution cancelled.");
         }
         const threadId = conn.threadId;
         cancelSub = token.onCancellationRequested(() => {
-          void this.cancelConnection(pool, threadId).finally(destroyOnce);
+          const cancelPool = this.getPool(params, connectTimeoutMs);
+          void this.cancelConnection(cancelPool, threadId).finally(destroyOnce);
         });
       }
 
@@ -1954,7 +2004,7 @@ export class MysqlEngine {
           try {
             await conn!.query("SET SESSION transaction_read_only = 1");
           } catch {
-            // Ignore on legacy servers lacking transaction_read_only.
+            await conn!.query("SET SESSION tx_read_only = 1");
           }
         }
 
@@ -1982,13 +2032,17 @@ export class MysqlEngine {
       };
 
       if (effectiveTimeoutMs > 0) {
-        const poolForCancel = this.getPool(params, connectTimeoutMs);
         const threadId = conn.threadId;
         return await raceWithCancelGrace({
           fn: execute,
           timeoutMs: effectiveTimeoutMs + 500,
           dialect: "mysql",
-          requestCancel: () => this.cancelConnection(poolForCancel, threadId),
+          settingName: "dripgrepDb.userSqlTimeoutMs",
+          requestCancel: () =>
+            this.cancelConnection(
+              this.getPool(params, connectTimeoutMs),
+              threadId
+            ),
           forceDestroy: destroyOnce,
         });
       }

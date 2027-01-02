@@ -7,6 +7,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 import { CONNECTIONS_KEY, ConnectionStore, SHARED_CONNECTIONS_SECRET_KEY } from "../src/connectionStore";
+import {
+  formatDripDbUri,
+  formatSearchSourceId,
+  isValidDatabaseSegment,
+  parseDripDbUri,
+  parseSearchSourceId,
+} from "../src/glob";
 function createMemento(initial = {}) {
   const map = new Map(Object.entries(initial));
   return {
@@ -249,6 +256,52 @@ test("ConnectionStore.save stores password before broadcasting shared metadata c
 
   storeA.dispose();
   storeB.dispose();
+});
+
+test("URI/source-ID validation rejects control chars and handles :: inside connection IDs", async () => {
+  assert.equal(isValidDatabaseSegment("analytics"), true);
+  assert.equal(isValidDatabaseSegment("my db"), true);
+  assert.equal(isValidDatabaseSegment(""), false);
+  assert.equal(isValidDatabaseSegment("   "), false);
+  assert.equal(isValidDatabaseSegment("."), false);
+  assert.equal(isValidDatabaseSegment(".."), false);
+  assert.equal(isValidDatabaseSegment("a/b"), false);
+  assert.equal(isValidDatabaseSegment("bad\0db"), false);
+  assert.equal(isValidDatabaseSegment("bad\ndb"), false);
+
+  assert.equal(parseDripDbUri("dripdb://mysql/id%00evil/db"), null);
+  assert.equal(parseDripDbUri("dripdb://mysql/../db"), null);
+  assert.equal(parseDripDbUri("dripdb://mysql/conn/bad%00db"), null);
+  assert.deepEqual(
+    parseDripDbUri(formatDripDbUri("mysql", "conn-1", "sales db")),
+    { dialect: "mysql", id: "conn-1", database: "sales db" }
+  );
+
+  const known = new Set(["ns::conn"]);
+  const sourceId = formatSearchSourceId("ns::conn", "analytics");
+  assert.deepEqual(parseSearchSourceId(sourceId, known), {
+    connId: "ns::conn",
+    database: "analytics",
+  });
+  assert.equal(
+    parseSearchSourceId(formatSearchSourceId("ns::conn", "bad\0db"), known),
+    null
+  );
+
+  const store = new ConnectionStore({
+    globalState: createMemento(),
+    secrets: createSharedSecrets(),
+  });
+  await store.ready();
+  await store.save(
+    {
+      ...sampleConn("sanitize-extras"),
+      extraSearchDatabases: ["good_db", "  ", "..", "bad/db", "null\0db", "chinook"],
+    },
+    "pw"
+  );
+  assert.deepEqual(store.get("sanitize-extras")?.extraSearchDatabases, ["good_db"]);
+  store.dispose();
 });
 
 test("ConnectionStore sanitizes extraSearchDatabases (dedupe, exclude default, trim)", async () => {

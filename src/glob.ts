@@ -27,6 +27,15 @@ export type WherePredicate =
       isString: boolean;
     };
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function isValidDatabaseSegment(value: string): boolean {
+  if (!value || !value.trim()) return false;
+  if (value === "." || value === ".." || value.includes("/")) return false;
+  if (CONTROL_CHAR_RE.test(value)) return false;
+  return true;
+}
+
 export function formatDripDbUri(
   dialect: DbDialect,
   id: string,
@@ -54,7 +63,7 @@ export function parseDripDbUri(
   } catch {
     return null;
   }
-  if (!id) return null;
+  if (!isValidDatabaseSegment(id)) return null;
   if (match[3] !== undefined) {
     let database: string;
     try {
@@ -62,7 +71,7 @@ export function parseDripDbUri(
     } catch {
       return null;
     }
-    if (!database || database === "." || database === ".." || database.includes("/")) {
+    if (!isValidDatabaseSegment(database)) {
       return null;
     }
     return { dialect, id, database };
@@ -87,7 +96,7 @@ export function parseSearchSourceId(
   if (knownConnIds.has(rawId)) {
     return { connId: rawId };
   }
-  const sep = rawId.indexOf("::");
+  const sep = rawId.lastIndexOf("::");
   if (sep <= 0) return null;
   const prefix = rawId.slice(0, sep);
   if (!knownConnIds.has(prefix)) return null;
@@ -97,7 +106,7 @@ export function parseSearchSourceId(
   } catch {
     return null;
   }
-  if (!database) return null;
+  if (!isValidDatabaseSegment(database)) return null;
   return { connId: prefix, database };
 }
 

@@ -48,6 +48,39 @@ describe("user SQL guardrails and normalization", () => {
     expect(
       isReadOnlySql("EXPLAIN UPDATE Track SET Name = 'x'", "mysql")
     ).toBe(false);
+    expect(
+      isReadOnlySql("SELECT set_config('default_transaction_read_only', 'off', false)", "postgres")
+    ).toBe(false);
+  });
+
+  it("clamps maxRows <= 0 to 1 instead of slicing off the last row", () => {
+    const mysqlZero = normalizeMysqlUserSqlResults(
+      [[1], [2], [3]],
+      [{ name: "id", type: 3 }],
+      { multiStatement: false, maxRows: -1, timeMs: 1 }
+    );
+    expect(mysqlZero[0]).toMatchObject({
+      kind: "rows",
+      totalRows: 1,
+      truncated: true,
+      rows: [[1]],
+    });
+
+    const pgZero = normalizePgUserSqlResults(
+      {
+        command: "SELECT",
+        rowCount: 3,
+        fields: [{ name: "id", dataTypeID: 23 }],
+        rows: [[1], [2], [3]],
+      },
+      { maxRows: 0, timeMs: 1 }
+    );
+    expect(pgZero[0]).toMatchObject({
+      kind: "rows",
+      totalRows: 1,
+      truncated: true,
+      rows: [[1]],
+    });
   });
 
   it("persists allowWrite only when explicitly true", async () => {
@@ -224,6 +257,47 @@ describe("user SQL guardrails and normalization", () => {
         { readOnly: false, multiStatement: false }
       )
     ).rejects.toThrow(/Write access is disabled/);
+
+    // Multi-statement requires Read/Write mode on both native engines.
+    await expect(
+      mysql.executeUserSql(base, "SELECT 1; SELECT 2;", {
+        readOnly: true,
+        multiStatement: true,
+      })
+    ).rejects.toThrow(/requires Read\/Write mode/i);
+    await expect(
+      pg.executeUserSql(
+        { ...base, dialect: "postgres", port: 5432 },
+        "SELECT 1; SELECT 2;",
+        { readOnly: true, multiStatement: true }
+      )
+    ).rejects.toThrow(/requires Read\/Write mode/i);
+
+    // Pre-cancelled token rejects immediately before opening a connection.
+    await expect(
+      mysql.executeUserSql(
+        base,
+        "SELECT 1",
+        { readOnly: true, multiStatement: false },
+        undefined,
+        {
+          isCancellationRequested: true,
+          onCancellationRequested: () => ({ dispose() {} }),
+        }
+      )
+    ).rejects.toThrow(/cancelled/i);
+    await expect(
+      pg.executeUserSql(
+        { ...base, dialect: "postgres", port: 5432 },
+        "SELECT 1",
+        { readOnly: true, multiStatement: false },
+        undefined,
+        {
+          isCancellationRequested: true,
+          onCancellationRequested: () => ({ dispose() {} }),
+        }
+      )
+    ).rejects.toThrow(/cancelled/i);
 
     await mysql.disposeAll();
     await pg.disposeAll();

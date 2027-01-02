@@ -1,3 +1,4 @@
+import { isValidDatabaseSegment } from "./glob";
 import type { ConnectionMetadata, DbConnectionParams } from "./types";
 
 export const CONNECTIONS_KEY = "dripgrepDb.connections.v1";
@@ -79,7 +80,13 @@ function sanitizeConnectionMetadata(
     for (const raw of meta.extraSearchDatabases) {
       if (typeof raw !== "string") continue;
       const trimmed = raw.trim();
-      if (!trimmed || trimmed === meta.database || seen.has(trimmed)) continue;
+      if (
+        !isValidDatabaseSegment(trimmed) ||
+        trimmed === meta.database ||
+        seen.has(trimmed)
+      ) {
+        continue;
+      }
       seen.add(trimmed);
       extras.push(trimmed);
     }

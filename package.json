@@ -131,6 +131,20 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "dripgrepDb.setDefaultDatabase",
+          "when": "false"
+        },
+        {
+          "command": "dripgrepDb.includeInSearch",
+          "when": "false"
+        },
+        {
+          "command": "dripgrepDb.removeFromSearch",
+          "when": "false"
+        }
+      ],
       "view/title": [
         {
           "command": "dripgrepDb.addConnection",

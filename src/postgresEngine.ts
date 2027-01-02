@@ -275,8 +275,12 @@ export function normalizePgUserSqlResults(
     const fields = Array.isArray(res.fields) ? res.fields : [];
     const rows = Array.isArray(res.rows) ? res.rows : [];
     if (fields.length > 0) {
-      const truncated = opts.maxRows !== undefined && rows.length > opts.maxRows;
-      const sliced = truncated ? rows.slice(0, opts.maxRows) : rows;
+      const limit =
+        typeof opts.maxRows === "number" && Number.isFinite(opts.maxRows)
+          ? Math.max(1, Math.floor(opts.maxRows))
+          : undefined;
+      const truncated = limit !== undefined && rows.length > limit;
+      const sliced = truncated ? rows.slice(0, limit) : rows;
       const sanitized = sliced.map((r) =>
         Array.isArray(r) ? r.map(sanitizeCellValue) : [sanitizeCellValue(r)]
       );
@@ -304,6 +308,8 @@ export function normalizePgUserSqlResults(
   return entries;
 }
 
+const MAX_CACHED_POOLS = 16;
+
 export class PostgresEngine {
   private readonly pools = new Map<string, PoolEntry>();
   private readonly catalogs = new Map<string, CatalogInfo>();
@@ -323,6 +329,8 @@ export class PostgresEngine {
     const key = poolCacheKey(params.id, params.database);
     const existing = this.pools.get(key);
     if (existing && existing.signature === sig) {
+      this.pools.delete(key);
+      this.pools.set(key, existing);
       return existing.pool;
     }
     if (existing) {
@@ -330,6 +338,17 @@ export class PostgresEngine {
       this.pools.delete(key);
       this.catalogs.delete(key);
       this.inFlightCatalogs.delete(key);
+    }
+    while (this.pools.size >= MAX_CACHED_POOLS) {
+      const oldestKey = this.pools.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.pools.get(oldestKey);
+      this.pools.delete(oldestKey);
+      this.catalogs.delete(oldestKey);
+      this.inFlightCatalogs.delete(oldestKey);
+      if (oldest) {
+        void oldest.pool.end().catch(() => {});
+      }
     }
 
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
@@ -626,9 +645,10 @@ export class PostgresEngine {
         client,
         release,
         async () => {
-          await client.query(`SET statement_timeout = ${catalogTimeoutMs}`);
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${catalogTimeoutMs}`);
           return client.query<{ name: string }>(
-            "SELECT datname AS name FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname"
+            "SELECT datname AS name FROM pg_database WHERE datistemplate = false AND datallowconn = true AND has_database_privilege(datname, 'CONNECT') ORDER BY datname"
           );
         },
         catalogTimeoutMs,
@@ -639,7 +659,12 @@ export class PostgresEngine {
       tainted = true;
       throw err;
     } finally {
-      release(tainted);
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
     }
   }
 
@@ -1625,10 +1650,18 @@ export class PostgresEngine {
         `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
       );
     }
-    if (opts.readOnly && !opts.multiStatement && !isReadOnlySql(sql, "postgres")) {
+    if (opts.readOnly && opts.multiStatement) {
       throw new Error(
-        "Read-Only mode only permits SELECT, WITH, SHOW, EXPLAIN, or VALUES. Switch to Read/Write (if allowed) or Multi-statement mode."
+        "Multi-statement execution on native PostgreSQL requires Read/Write mode. Enable Write Access for this connection in DripDB and switch to Read/Write, or run a single statement."
       );
+    }
+    if (opts.readOnly && !isReadOnlySql(sql, "postgres")) {
+      throw new Error(
+        "Read-Only mode only permits SELECT, WITH, SHOW, read-only EXPLAIN, or VALUES. Enable Read/Write mode (if allowed) to run modifying statements."
+      );
+    }
+    if (token?.isCancellationRequested) {
+      throw new Error("SQL execution cancelled.");
     }
 
     const connectTimeoutMs = clampFiniteInt(
@@ -1661,30 +1694,44 @@ export class PostgresEngine {
     });
 
     let cancelSub: { dispose(): void } | undefined;
-    let ended = false;
-    const endOnce = () => {
-      if (ended) return;
-      ended = true;
-      void runWithBoundedEnd(
-        () => client.end(),
-        () => {
-          try {
-            (
-              client as unknown as {
-                connection?: { stream?: { destroy?: () => void } };
-              }
-            ).connection?.stream?.destroy?.();
-          } catch {
-            // ignore stream destroy errors
+    let endPromise: Promise<void> | null = null;
+    const destroyStream = () => {
+      try {
+        (
+          client as unknown as {
+            connection?: { stream?: { destroy?: () => void } };
           }
-        },
-        1000
-      ).catch(() => {});
+        ).connection?.stream?.destroy?.();
+      } catch {
+        // ignore stream destroy errors
+      }
+    };
+    const endOnce = (): Promise<void> => {
+      if (!endPromise) {
+        endPromise = runWithBoundedEnd(
+          () => client.end(),
+          destroyStream,
+          1000
+        ).catch(() => {});
+      }
+      return endPromise;
     };
 
     const start = performance.now();
     try {
-      await client.connect();
+      await acquireWithTimeout(
+        () => client.connect(),
+        connectTimeoutMs,
+        () => {
+          destroyStream();
+        },
+        () =>
+          formatConnectTimeoutError(
+            connectTimeoutMs,
+            "postgres",
+            "opening dedicated SQL connection"
+          )
+      );
       const pid = (client as unknown as { processID?: number | null }).processID;
       const backendPid = typeof pid === "number" && pid > 0 ? pid : undefined;
 
@@ -1692,9 +1739,11 @@ export class PostgresEngine {
         if (token.isCancellationRequested) {
           throw new Error("SQL execution cancelled.");
         }
-        const pool = this.getPool(params, connectTimeoutMs);
         cancelSub = token.onCancellationRequested(() => {
-          void this.cancelBackend(pool, backendPid).finally(endOnce);
+          const cancelPool = this.getPool(params, connectTimeoutMs);
+          void this.cancelBackend(cancelPool, backendPid).finally(() => {
+            void endOnce();
+          });
         });
       }
 
@@ -1725,13 +1774,19 @@ export class PostgresEngine {
       };
 
       if (effectiveTimeoutMs > 0) {
-        const pool = this.getPool(params, connectTimeoutMs);
         return await raceWithCancelGrace({
           fn: execute,
           timeoutMs: effectiveTimeoutMs + 500,
           dialect: "postgres",
-          requestCancel: () => this.cancelBackend(pool, backendPid),
-          forceDestroy: endOnce,
+          settingName: "dripgrepDb.userSqlTimeoutMs",
+          requestCancel: () =>
+            this.cancelBackend(
+              this.getPool(params, connectTimeoutMs),
+              backendPid
+            ),
+          forceDestroy: () => {
+            void endOnce();
+          },
         });
       }
       return await execute();
@@ -1743,7 +1798,7 @@ export class PostgresEngine {
       throw new Error(scrubPassword(msg, params.password));
     } finally {
       cancelSub?.dispose();
-      endOnce();
+      await endOnce();
     }
   }
 }

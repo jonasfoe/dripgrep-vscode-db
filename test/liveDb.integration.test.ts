@@ -650,11 +650,11 @@ for (const kind of ["mysql", "mariadb"]) {
         assert.equal(explainRes.entries[0].rows.length, 1);
         assert.match(String(explainRes.entries[0].rows[0][0] ?? ""), /track/i);
 
-        // 3. Read-only multi-statement with session variable + multiple result sets
+        // 3. Multi-statement with session variable + multiple result sets (requires Read/Write mode on native MySQL)
         const multiRes = await engine.executeUserSql(
-          params,
+          rwParams,
           "SET @min_artist = 1; SELECT ArtistId, Name FROM Artist WHERE ArtistId >= @min_artist ORDER BY ArtistId LIMIT 2; SELECT COUNT(*) AS total_artists FROM Artist;",
-          { readOnly: true, multiStatement: true }
+          { readOnly: false, multiStatement: true }
         );
         assert.equal(multiRes.entries.length, 3);
         assert.equal(multiRes.entries[0].kind, "status");
@@ -664,23 +664,25 @@ for (const kind of ["mysql", "mariadb"]) {
         assert.equal(multiRes.entries[2].rows.length, 1);
         assert.ok(Number(multiRes.entries[2].rows[0][0]) >= 2);
 
-        // 4. Single SELECT when multiStatement: true
+        // 4. Single SELECT when multiStatement: true (requires Read/Write mode on native MySQL)
         const singleInMultiRes = await engine.executeUserSql(
-          params,
+          rwParams,
           "SELECT ArtistId FROM Artist ORDER BY ArtistId LIMIT 1",
-          { readOnly: true, multiStatement: true }
+          { readOnly: false, multiStatement: true }
         );
         assert.equal(singleInMultiRes.entries.length, 1);
         assert.equal(singleInMultiRes.entries[0].kind, "rows");
         assert.equal(singleInMultiRes.entries[0].rows.length, 1);
 
-        // 5. Server-side read-only enforcement in multiStatement: true
-        await assert.rejects(() =>
-          engine.executeUserSql(
-            params,
-            "SET @x = 1; INSERT INTO Artist (ArtistId, Name) VALUES (99999, 'Blocked');",
-            { readOnly: true, multiStatement: true }
-          )
+        // 5. Reject readOnly: true + multiStatement: true on native MySQL (requires Read/Write mode)
+        await assert.rejects(
+          () =>
+            engine.executeUserSql(
+              params,
+              "SET @x = 1; INSERT INTO Artist (ArtistId, Name) VALUES (99999, 'Blocked');",
+              { readOnly: true, multiStatement: true }
+            ),
+          /requires Read\/Write mode/i
         );
         const [blockedRows] = await seedConn.query(
           "SELECT COUNT(*) AS cnt FROM Artist WHERE ArtistId = 99999"
@@ -1031,11 +1033,11 @@ if (shouldRun("postgres")) {
         assert.equal(explainRes.entries[0].kind, "rows");
         assert.equal(explainRes.entries[0].rows.length, 1);
 
-        // 3. Read-only multi-statement with SET + two SELECTs
+        // 3. Multi-statement with SET + two SELECTs (requires Read/Write mode on native PostgreSQL)
         const multiRes = await engine.executeUserSql(
-          params,
+          rwParams,
           `SET work_mem = '8MB'; SELECT current_setting('work_mem') AS wm; SELECT "ArtistId", "Name" FROM "Artist" ORDER BY "ArtistId" LIMIT 2;`,
-          { readOnly: true, multiStatement: true }
+          { readOnly: false, multiStatement: true }
         );
         assert.equal(multiRes.entries.length, 3);
         assert.equal(multiRes.entries[0].kind, "status");
@@ -1045,17 +1047,17 @@ if (shouldRun("postgres")) {
         assert.equal(multiRes.entries[2].kind, "rows");
         assert.equal(multiRes.entries[2].rows.length, 2);
 
-        // 4. Single SELECT when multiStatement: true
+        // 4. Single SELECT when multiStatement: true (requires Read/Write mode on native PostgreSQL)
         const singleInMultiRes = await engine.executeUserSql(
-          params,
+          rwParams,
           'SELECT "ArtistId" FROM "Artist" ORDER BY "ArtistId" LIMIT 1',
-          { readOnly: true, multiStatement: true }
+          { readOnly: false, multiStatement: true }
         );
         assert.equal(singleInMultiRes.entries.length, 1);
         assert.equal(singleInMultiRes.entries[0].kind, "rows");
         assert.equal(singleInMultiRes.entries[0].rows.length, 1);
 
-        // 5. Server-side read-only enforcement in multiStatement: true
+        // 5. Reject readOnly: true + multiStatement: true on native PostgreSQL (requires Read/Write mode)
         await assert.rejects(
           () =>
             engine.executeUserSql(
@@ -1063,7 +1065,7 @@ if (shouldRun("postgres")) {
               `SELECT 1; INSERT INTO "Artist" ("ArtistId", "Name") VALUES (99999, 'Blocked');`,
               { readOnly: true, multiStatement: true }
             ),
-          /read-only/i
+          /requires Read\/Write mode/i
         );
         const blockedRes = await seedClient.query(
           'SELECT COUNT(*) AS cnt FROM "Artist" WHERE "ArtistId" = 99999'

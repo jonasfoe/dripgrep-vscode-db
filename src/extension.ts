@@ -1342,7 +1342,13 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         loadParams: async () => {
           const base = await store.getWithSecret(parsed.id);
           if (!base) return null;
-          return parsed.database ? { ...base, database: parsed.database } : base;
+          return parsed.database && parsed.database !== base.database
+            ? {
+                ...base,
+                database: parsed.database,
+                name: `${base.name} / ${parsed.database}`,
+              }
+            : base;
         },
         extensions: vscode.extensions,
       });

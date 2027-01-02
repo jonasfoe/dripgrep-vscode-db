@@ -12,16 +12,29 @@ import {
   type ColumnValueKind,
 } from "./glob";
 import {
+  CANCEL_QUERY_TIMEOUT_MS,
+  CATALOG_TTL_MS,
+  clampMaxRows,
+  connectionSignature,
+  containsReadOnlyEscape,
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
   DEFAULT_USER_SQL_TIMEOUT_MS,
+  EXACT_COUNT_MAX_ESTIMATE,
+  formatMatchValue,
   isReadOnlySql,
+  MAX_CACHED_POOLS,
+  MAX_USER_SQL_TIMEOUT_MS,
+  poolCacheKey,
+  poolKeyConnId,
+  QUERY_CONCURRENCY,
+  sanitizeCellValue,
   scrubPassword,
   type EngineTimeoutOptions,
   type SearchEngineOptions,
   type TestConnectionResult,
-} from "./mysqlEngine";
+} from "./engineCommon";
 import {
   acquireWithTimeout,
   clampFiniteInt,
@@ -48,11 +61,6 @@ import type {
   SearchEvent,
 } from "./types";
 import { buildPostgresTlsConfig } from "./tls";
-
-const CATALOG_TTL_MS = 5 * 60 * 1000;
-const QUERY_CONCURRENCY = 3;
-const EXACT_COUNT_MAX_ESTIMATE = 50_000;
-const CANCEL_QUERY_TIMEOUT_MS = 1_500;
 
 const PRESERVE_TEXT_OIDS = new Set([
   1082, // date
@@ -95,80 +103,6 @@ const PG_OID_NAMES: Record<number, string> = {
 interface PoolEntry {
   signature: string;
   pool: Pool;
-}
-
-function poolCacheKey(id: string, database: string): string {
-  return `${id}\0${database}`;
-}
-
-function poolKeyConnId(key: string): string {
-  const idx = key.indexOf("\0");
-  return idx >= 0 ? key.slice(0, idx) : key;
-}
-
-function connectionSignature(
-  params: DbConnectionParams,
-  connectTimeoutMs: number
-): string {
-  return JSON.stringify([
-    params.host,
-    params.port,
-    params.database,
-    params.user,
-    params.password,
-    params.ssl,
-    params.sslCertFingerprint256 ?? "",
-    connectTimeoutMs,
-  ]);
-}
-
-function sanitizeCellValue(value: unknown): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "bigint") {
-    return Number.MIN_SAFE_INTEGER <= value && value <= Number.MAX_SAFE_INTEGER
-      ? Number(value)
-      : value.toString();
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Buffer.isBuffer(value)) {
-    if (value.length <= 64) {
-      return `0x${value.toString("hex")}`;
-    }
-    return `0x${value.subarray(0, 64).toString("hex")}… (${value.length} bytes)`;
-  }
-  if (typeof value === "object") {
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return String(value);
-    }
-  }
-  return value;
-}
-
-function formatMatchValue(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "boolean" ||
-    typeof value === "bigint"
-  ) {
-    return String(value);
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Buffer.isBuffer(value)) {
-    return value.toString("utf8");
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
 }
 
 function extractColumns(fields: readonly FieldDef[]): RemoteColumnInfo[] {
@@ -247,8 +181,6 @@ function buildPgWhereQuery(
   };
 }
 
-const MAX_USER_SQL_TIMEOUT_MS = 600_000;
-
 interface PgResultLike {
   command?: string;
   rowCount?: number | null;
@@ -275,10 +207,7 @@ export function normalizePgUserSqlResults(
     const fields = Array.isArray(res.fields) ? res.fields : [];
     const rows = Array.isArray(res.rows) ? res.rows : [];
     if (fields.length > 0) {
-      const limit =
-        typeof opts.maxRows === "number" && Number.isFinite(opts.maxRows)
-          ? Math.max(1, Math.floor(opts.maxRows))
-          : undefined;
+      const limit = clampMaxRows(opts.maxRows);
       const truncated = limit !== undefined && rows.length > limit;
       const sliced = truncated ? rows.slice(0, limit) : rows;
       const sanitized = sliced.map((r) =>
@@ -307,8 +236,6 @@ export function normalizePgUserSqlResults(
   }
   return entries;
 }
-
-const MAX_CACHED_POOLS = 16;
 
 export class PostgresEngine {
   private readonly pools = new Map<string, PoolEntry>();
@@ -1650,15 +1577,18 @@ export class PostgresEngine {
         `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
       );
     }
-    if (opts.readOnly && opts.multiStatement) {
-      throw new Error(
-        "Multi-statement execution on native PostgreSQL requires Read/Write mode. Enable Write Access for this connection in DripDB and switch to Read/Write, or run a single statement."
-      );
-    }
-    if (opts.readOnly && !isReadOnlySql(sql, "postgres")) {
-      throw new Error(
-        "Read-Only mode only permits SELECT, WITH, SHOW, read-only EXPLAIN, or VALUES. Enable Read/Write mode (if allowed) to run modifying statements."
-      );
+    if (opts.readOnly) {
+      if (opts.multiStatement) {
+        if (containsReadOnlyEscape(sql, "postgres")) {
+          throw new Error(
+            "Read-Only mode cannot run statements that disable read-only protection (such as READ WRITE or default_transaction_read_only). Switch to Read/Write mode if allowed."
+          );
+        }
+      } else if (!isReadOnlySql(sql, "postgres")) {
+        throw new Error(
+          "Read-Only mode only permits SELECT, WITH, SHOW, read-only EXPLAIN, or VALUES. Enable Read/Write mode (if allowed) to run modifying statements."
+        );
+      }
     }
     if (token?.isCancellationRequested) {
       throw new Error("SQL execution cancelled.");

@@ -20,7 +20,7 @@ export interface ConnectionMetadata {
 
 export interface DbConnectionParams extends ConnectionMetadata {
   password: string;
-  readOnly: true;
+  readOnly?: boolean;
 }
 
 export type MysqlConnectionParams = DbConnectionParams;
@@ -132,7 +132,6 @@ export interface DataSearchSourceConnection {
   format: DbDialect;
   defaultEnabled: boolean;
   allowWrite?: boolean;
-  extraSearchDatabases?: string[];
 }
 
 export interface DataSearchSourceQuery {

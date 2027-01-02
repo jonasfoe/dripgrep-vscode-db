@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ConnectionStore } from "../src/connectionStore";
 import {
   MysqlEngine,
+  containsReadOnlyEscape,
   isReadOnlySql,
   normalizeMysqlUserSqlResults,
 } from "../src/mysqlEngine";
@@ -258,20 +259,45 @@ describe("user SQL guardrails and normalization", () => {
       )
     ).rejects.toThrow(/Write access is disabled/);
 
-    // Multi-statement requires Read/Write mode on both native engines.
+    // Multi-statement RO mode blocks explicit read-only escape tokens while allowing normal scripts.
+    expect(
+      containsReadOnlyEscape("SET @min_artist = 1; SELECT * FROM Artist;", "mysql")
+    ).toBe(false);
+    expect(
+      containsReadOnlyEscape("SET work_mem = '8MB'; SELECT * FROM \"Artist\";", "postgres")
+    ).toBe(false);
+    expect(
+      containsReadOnlyEscape("SET SESSION transaction_read_only = 0; DELETE FROM Artist;", "mysql")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("SET default_transaction_read_only = off; DELETE FROM \"Artist\";", "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("BEGIN READ WRITE; DELETE FROM \"Artist\"; COMMIT;", "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("START TRANSACTION READ WRITE; DELETE FROM Artist;", "mysql")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("SELECT set_config('default_transaction_read_only', 'off', false);", "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("/*!50000 SET SESSION transaction_read_only = 0 */", "mysql")
+    ).toBe(true);
+
     await expect(
-      mysql.executeUserSql(base, "SELECT 1; SELECT 2;", {
+      mysql.executeUserSql(base, "SET SESSION transaction_read_only = 0; SELECT 1;", {
         readOnly: true,
         multiStatement: true,
       })
-    ).rejects.toThrow(/requires Read\/Write mode/i);
+    ).rejects.toThrow(/cannot run statements that disable read-only protection/i);
     await expect(
       pg.executeUserSql(
         { ...base, dialect: "postgres", port: 5432 },
-        "SELECT 1; SELECT 2;",
+        "BEGIN READ WRITE; SELECT 1; COMMIT;",
         { readOnly: true, multiStatement: true }
       )
-    ).rejects.toThrow(/requires Read\/Write mode/i);
+    ).rejects.toThrow(/cannot run statements that disable read-only protection/i);
 
     // Pre-cancelled token rejects immediately before opening a connection.
     await expect(

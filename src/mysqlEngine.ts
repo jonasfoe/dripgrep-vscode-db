@@ -11,13 +11,36 @@ import {
   quoteMysqlIdent,
   type ColumnValueKind,
 } from "./glob";
+import {
+  CANCEL_QUERY_TIMEOUT_MS,
+  CATALOG_TTL_MS,
+  clampMaxRows,
+  connectionSignature,
+  containsReadOnlyEscape,
+  DEFAULT_CATALOG_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
+  DEFAULT_USER_SQL_TIMEOUT_MS,
+  EXACT_COUNT_MAX_ESTIMATE,
+  formatMatchValue,
+  isReadOnlySql,
+  MAX_CACHED_POOLS,
+  MAX_USER_SQL_TIMEOUT_MS,
+  poolCacheKey,
+  poolKeyConnId,
+  QUERY_CONCURRENCY,
+  sanitizeCellValue,
+  scrubPassword,
+  type EngineTimeoutOptions,
+  type SearchEngineOptions,
+  type TestConnectionResult,
+} from "./engineCommon";
 import type {
   CancellationTokenLike,
   CatalogColumn,
   CatalogInfo,
   CatalogTable,
   DataSearchSourceQuery,
-  DbDialect,
   ExecuteUserSqlOptions,
   ExecuteUserSqlResult,
   ExecuteUserSqlResultEntry,
@@ -28,13 +51,9 @@ import type {
   RemoteWhereFilter,
   SearchEvent,
 } from "./types";
-import { tokenizeSql, type SqlToken } from "./sqlTokenizer";
 import {
   acquireWithTimeout,
   clampFiniteInt,
-  DEFAULT_CATALOG_TIMEOUT_MS,
-  DEFAULT_CONNECT_TIMEOUT_MS,
-  DEFAULT_QUERY_TIMEOUT_MS,
   formatConnectTimeoutError,
   MAX_TIMEOUT_MS,
   raceWithCancelGrace,
@@ -43,112 +62,22 @@ import {
 } from "./timeout";
 import { buildMysqlTlsOptions } from "./tls";
 
-export const DEFAULT_USER_SQL_TIMEOUT_MS = 60_000;
-const MAX_USER_SQL_TIMEOUT_MS = 600_000;
-
 export {
+  containsReadOnlyEscape,
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
+  DEFAULT_USER_SQL_TIMEOUT_MS,
+  isReadOnlySql,
+  scrubPassword,
+  type EngineTimeoutOptions,
+  type SearchEngineOptions,
+  type TestConnectionResult,
 };
-
-const CATALOG_TTL_MS = 5 * 60 * 1000;
-const QUERY_CONCURRENCY = 3;
-const EXACT_COUNT_MAX_ESTIMATE = 50_000;
-const CANCEL_QUERY_TIMEOUT_MS = 1_500;
-
-export interface EngineTimeoutOptions {
-  connectTimeoutMs?: number;
-  catalogTimeoutMs?: number;
-  queryTimeoutMs?: number;
-}
-
-export interface SearchEngineOptions extends EngineTimeoutOptions {
-  queryTimeoutMs: number;
-  indexedColumnsOnly: boolean;
-  maxUnindexedTableRows: number;
-  maxMatchesPerTable: number;
-}
-
-export interface TestConnectionResult {
-  version: string;
-  database: string;
-  tableCount: number;
-}
 
 interface PoolEntry {
   signature: string;
   pool: mysql.Pool;
-}
-
-function poolCacheKey(id: string, database: string): string {
-  return `${id}\0${database}`;
-}
-
-function poolKeyConnId(key: string): string {
-  const idx = key.indexOf("\0");
-  return idx >= 0 ? key.slice(0, idx) : key;
-}
-
-function connectionSignature(
-  params: MysqlConnectionParams,
-  connectTimeoutMs: number
-): string {
-  return JSON.stringify([
-    params.host,
-    params.port,
-    params.database,
-    params.user,
-    params.password,
-    params.ssl,
-    params.sslCertFingerprint256 ?? "",
-    connectTimeoutMs,
-  ]);
-}
-
-function sanitizeCellValue(value: unknown): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "bigint") {
-    return Number.MIN_SAFE_INTEGER <= value && value <= Number.MAX_SAFE_INTEGER
-      ? Number(value)
-      : value.toString();
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Buffer.isBuffer(value)) {
-    if (value.length <= 64) {
-      return `0x${value.toString("hex")}`;
-    }
-    return `0x${value.subarray(0, 64).toString("hex")}… (${value.length} bytes)`;
-  }
-  if (typeof value === "object") {
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return String(value);
-    }
-  }
-  return value;
-}
-
-function formatMatchValue(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value);
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Buffer.isBuffer(value)) {
-    return value.toString("utf8");
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
 }
 
 const MYSQL_FIELD_TYPE_NAMES: Record<number, string> = {
@@ -192,179 +121,6 @@ function extractColumns(fields: mysql.FieldPacket[]): RemoteColumnInfo[] {
     name: f.name,
     type: fieldTypeName(f),
   }));
-}
-
-export function scrubPassword(message: string, password: string): string {
-  if (!password) return message;
-  let scrubbed = message.split(password).join("[REDACTED]");
-  const encoded = encodeURIComponent(password);
-  if (encoded !== password) {
-    scrubbed = scrubbed.split(encoded).join("[REDACTED]");
-  }
-  return scrubbed;
-}
-
-const ALLOWED_READ_ONLY_LEADING_KEYWORDS = new Set([
-  "SELECT",
-  "WITH",
-  "SHOW",
-  "DESCRIBE",
-  "DESC",
-  "VALUES",
-]);
-
-const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "REPLACE",
-  "MERGE",
-  "CREATE",
-  "DROP",
-  "ALTER",
-  "TRUNCATE",
-  "RENAME",
-  "VACUUM",
-  "REINDEX",
-  "CLUSTER",
-  "REFRESH",
-  "OPTIMIZE",
-  "REPAIR",
-  "HANDLER",
-  "PURGE",
-  "INSTALL",
-  "UNINSTALL",
-  "DISCARD",
-  "CHECKPOINT",
-  "COPY",
-  "GRANT",
-  "REVOKE",
-  "COMMIT",
-  "ROLLBACK",
-  "START",
-  "BEGIN",
-  "SAVEPOINT",
-  "CALL",
-  "DO",
-  "LOCK",
-  "SET",
-  "RESET",
-  "LOAD",
-  "INTO",
-  "OUTFILE",
-  "DUMPFILE",
-  "KILL",
-  "FLUSH",
-  "SHUTDOWN",
-  "UNLOCK",
-  "PREPARE",
-  "EXECUTE",
-  "DEALLOCATE",
-  "SET_CONFIG",
-]);
-
-/**
- * Validate that a SQL string is a single strictly read-only statement (no
- * `;`-separated multi-statement batches, writes, DDL, or transaction escapes).
- *
- * Defense-in-depth layer alongside wire-protocol single-statement enforcement
- * and server-side read-only transactions.
- */
-export function isReadOnlySql(
-  sql: string,
-  dialect: DbDialect = "mysql"
-): boolean {
-  if (typeof sql !== "string" || sql.trim().length === 0) {
-    return false;
-  }
-
-  let tokens: SqlToken[];
-  let hasExecutableComment: boolean;
-  try {
-    ({ tokens, hasExecutableComment } = tokenizeSql(sql, dialect));
-  } catch {
-    return false;
-  }
-  if (dialect === "mysql" && hasExecutableComment) {
-    return false;
-  }
-
-  if (tokens.length === 0) return false;
-
-  for (let t = 0; t < tokens.length; t++) {
-    const tok = tokens[t];
-    if (tok.kind === "semi" && t < tokens.length - 1) {
-      return false;
-    }
-  }
-
-  const last = tokens[tokens.length - 1];
-  const effective = last.kind === "semi" ? tokens.slice(0, -1) : tokens;
-  if (effective.length === 0) return false;
-
-  for (let t = 0; t < effective.length; t++) {
-    const tok = effective[t];
-    if (tok.kind !== "word") continue;
-    const prev = t > 0 ? effective[t - 1] : undefined;
-    const prevBeforeDot = t > 1 ? effective[t - 2] : undefined;
-    if (prev && prev.kind === "dot" && prevBeforeDot?.kind === "word") {
-      continue;
-    }
-    if (FORBIDDEN_READ_ONLY_KEYWORDS.has(tok.value)) {
-      return false;
-    }
-  }
-
-  let idx = 0;
-  const skipLeadingParens = () => {
-    while (idx < effective.length) {
-      const cur = effective[idx];
-      if (cur.kind === "paren" && cur.value === "(") idx++;
-      else break;
-    }
-  };
-
-  skipLeadingParens();
-  if (idx >= effective.length) return false;
-
-  let first = effective[idx];
-  if (first.kind === "word" && first.value === "EXPLAIN") {
-    idx++;
-    const maybeAnalyze = effective[idx];
-    if (maybeAnalyze?.kind === "word" && maybeAnalyze.value === "ANALYZE") {
-      idx++;
-    }
-    const maybeFormat = effective[idx];
-    if (
-      dialect === "mysql" &&
-      maybeFormat?.kind === "word" &&
-      maybeFormat.value === "FORMAT"
-    ) {
-      idx++;
-      // Optional '=' (tokenized as 'other') and format name (JSON/TREE/TRADITIONAL).
-      if (effective[idx]?.kind === "other") idx++;
-      if (effective[idx]?.kind === "word") idx++;
-    }
-    const maybeOpen = effective[idx];
-    if (maybeOpen?.kind === "paren" && maybeOpen.value === "(") {
-      let depth = 1;
-      idx++;
-      while (idx < effective.length && depth > 0) {
-        const cur = effective[idx];
-        if (cur.kind === "paren" && cur.value === "(") depth++;
-        else if (cur.kind === "paren" && cur.value === ")") depth--;
-        idx++;
-      }
-    }
-    skipLeadingParens();
-    if (idx >= effective.length) return false;
-    first = effective[idx];
-  }
-
-  return (
-    first.kind === "word" &&
-    ALLOWED_READ_ONLY_LEADING_KEYWORDS.has(first.value)
-  );
 }
 
 export function isMariaDbVersion(version: string): boolean {
@@ -468,10 +224,7 @@ function normalizeSingleMysqlRowSet(
   opts: { maxRows?: number; timeMs: number }
 ): ExecuteUserSqlResultEntry {
   const fieldArr = Array.isArray(fields) ? (fields as mysql.FieldPacket[]) : [];
-  const limit =
-    typeof opts.maxRows === "number" && Number.isFinite(opts.maxRows)
-      ? Math.max(1, Math.floor(opts.maxRows))
-      : undefined;
+  const limit = clampMaxRows(opts.maxRows);
   const truncated = limit !== undefined && rows.length > limit;
   const sliced = truncated ? rows.slice(0, limit) : rows;
   const sanitized = sliced.map((r) =>
@@ -555,8 +308,6 @@ export function normalizeMysqlUserSqlResults(
   }
   return entries;
 }
-
-const MAX_CACHED_POOLS = 16;
 
 export class MysqlEngine {
   private readonly pools = new Map<string, PoolEntry>();
@@ -1884,15 +1635,18 @@ export class MysqlEngine {
         `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
       );
     }
-    if (opts.readOnly && opts.multiStatement) {
-      throw new Error(
-        "Multi-statement execution on native MySQL requires Read/Write mode. Enable Write Access for this connection in DripDB and switch to Read/Write, or run a single statement."
-      );
-    }
-    if (opts.readOnly && !isReadOnlySql(sql, "mysql")) {
-      throw new Error(
-        "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or read-only EXPLAIN. Enable Read/Write mode (if allowed) to run modifying statements."
-      );
+    if (opts.readOnly) {
+      if (opts.multiStatement) {
+        if (containsReadOnlyEscape(sql, "mysql")) {
+          throw new Error(
+            "Read-Only mode cannot run statements that disable read-only protection (such as READ WRITE or transaction_read_only). Switch to Read/Write mode if allowed."
+          );
+        }
+      } else if (!isReadOnlySql(sql, "mysql")) {
+        throw new Error(
+          "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or read-only EXPLAIN. Enable Read/Write mode (if allowed) to run modifying statements."
+        );
+      }
     }
     if (token?.isCancellationRequested) {
       throw new Error("SQL execution cancelled.");

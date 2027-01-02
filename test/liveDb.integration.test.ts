@@ -595,9 +595,21 @@ for (const kind of ["mysql", "mariadb"]) {
         const exactCount = await engine.countTableRows(params, "Customer", 5000);
         assert.equal(exactCount, 59);
 
+        const dbs = await engine.listDatabases(params);
+        assert.ok(dbs.includes(cfg.database), `listDatabases(${label}) should include ${cfg.database}: ${dbs.join(",")}`);
+
         await assert.rejects(
           () => engine.runReadOnlyQuery(params, "DELETE FROM Customer WHERE CustomerId = 1"),
           /read-only/i
+        );
+        await assert.rejects(
+          () =>
+            engine.executeUserSql(
+              params,
+              "SET @@session.transaction_read_only = 0; DELETE FROM Customer WHERE CustomerId = 1;",
+              { readOnly: true, multiStatement: true }
+            ),
+          /cannot run statements that disable read-only protection/i
         );
       } finally {
         await engine.disposeAll();
@@ -986,9 +998,30 @@ if (shouldRun("postgres")) {
         const exactCount = await engine.countTableRows(params, "Customer", 5000);
         assert.equal(exactCount, 59);
 
+        const dbs = await engine.listDatabases(params);
+        assert.ok(dbs.includes(cfg.database), `listDatabases(PostgreSQL) should include ${cfg.database}: ${dbs.join(",")}`);
+
         await assert.rejects(
           () => engine.runReadOnlyQuery(params, 'DELETE FROM "Customer" WHERE "CustomerId" = 1'),
           /read-only/i
+        );
+        await assert.rejects(
+          () =>
+            engine.executeUserSql(
+              params,
+              `SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false); DELETE FROM "Customer" WHERE "CustomerId" = 1;`,
+              { readOnly: true, multiStatement: true }
+            ),
+          /cannot run statements that disable read-only protection/i
+        );
+        await assert.rejects(
+          () =>
+            engine.executeUserSql(
+              params,
+              `SET "default_transaction_read_only" = off; DELETE FROM "Customer" WHERE "CustomerId" = 1;`,
+              { readOnly: true, multiStatement: true }
+            ),
+          /cannot run statements that disable read-only protection/i
         );
       } finally {
         await engine.disposeAll();

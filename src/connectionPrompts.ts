@@ -7,6 +7,7 @@ import { openInDripView } from "./dripViewDeepLink";
 import {
   dialectLabel,
   formatEndpoint,
+  scrubPassword,
   type SearchEngineOptions,
 } from "./engineCommon";
 import { formatDripDbUri } from "./glob";
@@ -399,7 +400,8 @@ export async function promptAddConnection(
     );
     return meta;
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = scrubPassword(raw, password);
     const choice = await vscode.window.showErrorMessage(
       `Connection test failed: ${msg}`,
       "Save Anyway",
@@ -483,7 +485,8 @@ export async function promptConfigureTls(
         `${latest.name}: TLS updated (${dialectLabel(refreshedParams.dialect)} ${res.version}, ${res.tableCount} tables).`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const raw = err instanceof Error ? err.message : String(err);
+      const msg = scrubPassword(raw, refreshedParams.password);
       void vscode.window.showErrorMessage(
         `${latest.name}: TLS setting saved, but test failed: ${msg}`
       );
@@ -598,26 +601,30 @@ export async function promptEditConnectionDetails(
     sslCertSummary = updatedTls.sslCertSummary;
   }
 
+  const applyEdits = (base: ConnectionMetadata): ConnectionMetadata => {
+    const {
+      sslCertFingerprint256: _oldFp,
+      sslCertSummary: _oldSummary,
+      ...rest
+    } = base;
+    return {
+      ...rest,
+      name: name.trim(),
+      host,
+      port,
+      database,
+      user,
+      ssl,
+      defaultEnabled: defaultPick.value,
+      ...(ssl === "pin-cert" && sslCertFingerprint256
+        ? { sslCertFingerprint256, sslCertSummary }
+        : {}),
+    };
+  };
+
   const latest = store.get(conn.id);
   if (!latest) return;
-  const {
-    sslCertFingerprint256: _oldFp,
-    sslCertSummary: _oldSummary,
-    ...restMeta
-  } = latest;
-  const updatedMeta: ConnectionMetadata = {
-    ...restMeta,
-    name: name.trim(),
-    host,
-    port,
-    database,
-    user,
-    ssl,
-    defaultEnabled: defaultPick.value,
-    ...(sslCertFingerprint256
-      ? { sslCertFingerprint256, sslCertSummary }
-      : {}),
-  };
+  const updatedMeta = applyEdits(latest);
 
   const existingWithSecret = await store.getWithSecret(latest.id);
   const password = existingWithSecret?.password ?? "";
@@ -639,15 +646,13 @@ export async function promptEditConnectionDetails(
     const stillExists = store.get(latest.id);
     if (!stillExists) return;
     await eng.closePool(latest.id);
-    await store.save({
-      ...stillExists,
-      ...updatedMeta,
-    });
+    await store.save(applyEdits(stillExists));
     void vscode.window.showInformationMessage(
       `Updated ${updatedMeta.name} (${label} ${res.version}, ${res.tableCount} tables).`
     );
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = scrubPassword(raw, password);
     const choice = await vscode.window.showErrorMessage(
       `Connection test failed: ${msg}`,
       "Save Anyway",
@@ -657,10 +662,7 @@ export async function promptEditConnectionDetails(
       const stillExists = store.get(latest.id);
       if (!stillExists) return;
       await eng.closePool(latest.id);
-      await store.save({
-        ...stillExists,
-        ...updatedMeta,
-      });
+      await store.save(applyEdits(stillExists));
     }
   }
 }
@@ -704,7 +706,8 @@ export async function promptRotatePassword(
       `Password updated for ${stillExists.name} (${label} ${res.version}, ${res.tableCount} tables).`
     );
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = scrubPassword(raw, newPassword);
     const choice = await vscode.window.showErrorMessage(
       `Connection test failed with new password: ${msg}`,
       "Save Anyway",
@@ -738,7 +741,8 @@ export async function promptConfigureExtraSearchDatabases(
       () => eng.listDatabases(params, getEngineOptions())
     );
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = scrubPassword(raw, params.password);
     void vscode.window.showErrorMessage(
       `Failed to list ${noun} for "${conn.name}": ${msg}`
     );
@@ -778,6 +782,12 @@ export async function promptConfigureExtraSearchDatabases(
   const latest = store.get(conn.id);
   if (!latest) return;
   const selected = picks.map((p) => p.label);
+  const removed = (latest.extraSearchDatabases ?? []).filter(
+    (db) => !selected.includes(db)
+  );
+  if (removed.length > 0) {
+    await Promise.all(removed.map((db) => eng.closePool(latest.id, db)));
+  }
   const { extraSearchDatabases: _prev, ...rest } = latest;
   await store.save({
     ...rest,

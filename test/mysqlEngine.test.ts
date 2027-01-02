@@ -849,3 +849,60 @@ test("MysqlEngine loadCatalog deduplicates concurrent calls, cancels+destroys on
   assert.equal(roDestroyed, true);
   assert.equal(roReleased, false);
 });
+
+test("MysqlEngine.listDatabases emits valid timed SQL without double SELECT for MySQL and MariaDB", async () => {
+  const seenSql: string[] = [];
+  let currentVer = "8.4.3";
+  const engine = new MysqlEngine() as any;
+  engine.getPool = () => ({
+    async getConnection() {
+      return {
+        threadId: 12,
+        async query(arg: string | { sql: string }) {
+          const sql = typeof arg === "string" ? arg : arg.sql;
+          seenSql.push(sql);
+          if (sql.includes("VERSION()")) {
+            return [[{ ver: currentVer }], []];
+          }
+          return [[{ name: "appdb" }, { name: "analytics" }], []];
+        },
+        release() {},
+        destroy() {},
+      };
+    },
+    async query() {
+      return [[], []];
+    },
+  });
+
+  const base = {
+    id: "mysql-list-1",
+    name: "MySQL",
+    dialect: "mysql" as const,
+    host: "127.0.0.1",
+    port: 3306,
+    database: "",
+    user: "ro",
+    password: "pw",
+    ssl: "disable" as const,
+    defaultEnabled: true,
+    readOnly: true as const,
+  };
+
+  const mysqlDbs = await engine.listDatabases(base, { catalogTimeoutMs: 5000 });
+  assert.deepEqual(mysqlDbs, ["appdb", "analytics"]);
+  const mysqlListSql = seenSql.find((s) => s.includes("INFORMATION_SCHEMA.SCHEMATA"))!;
+  assert.match(mysqlListSql, /^SELECT \/\*\+ MAX_EXECUTION_TIME\(5000\) \*\/ SCHEMA_NAME AS name FROM INFORMATION_SCHEMA\.SCHEMATA/);
+  assert.ok(!/SELECT\s+SELECT/i.test(mysqlListSql), `double SELECT in MySQL SQL: ${mysqlListSql}`);
+
+  seenSql.length = 0;
+  currentVer = "11.4.2-MariaDB";
+  const mariaDbs = await engine.listDatabases(
+    { ...base, id: "maria-list-1" },
+    { catalogTimeoutMs: 5000 }
+  );
+  assert.deepEqual(mariaDbs, ["appdb", "analytics"]);
+  const mariaListSql = seenSql.find((s) => s.includes("INFORMATION_SCHEMA.SCHEMATA"))!;
+  assert.match(mariaListSql, /^SET STATEMENT max_statement_time=5 FOR SELECT SCHEMA_NAME AS name FROM INFORMATION_SCHEMA\.SCHEMATA/);
+  assert.ok(!/SELECT\s+SELECT/i.test(mariaListSql), `double SELECT in MariaDB SQL: ${mariaListSql}`);
+});

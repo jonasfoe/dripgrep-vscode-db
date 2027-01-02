@@ -18,6 +18,7 @@ import {
   DEFAULT_USER_SQL_TIMEOUT_MS,
   dialectLabel,
   formatEndpoint,
+  scrubPassword,
 } from "./engineCommon";
 import { formatDripDbUri } from "./glob";
 import { MysqlEngine } from "./mysqlEngine";
@@ -238,7 +239,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.includeInSearch",
     async (node?: DbTreeNode) => {
       if (!node || node.kind !== "database" || node.isDefault) return;
-      const latest = store.get(node.conn.id) ?? node.conn;
+      const latest = store.get(node.conn.id);
+      if (!latest) return;
       const extras = [...(latest.extraSearchDatabases ?? [])];
       if (!extras.includes(node.database)) {
         extras.push(node.database);
@@ -295,7 +297,8 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
           `${conn.name}: OK (${dialectLabel(params.dialect)} ${res.version}, ${res.tableCount} tables).`
         );
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const msg = scrubPassword(raw, params.password);
         void vscode.window.showErrorMessage(`${conn.name}: ${msg}`);
       }
     }

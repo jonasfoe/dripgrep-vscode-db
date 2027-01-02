@@ -4,7 +4,6 @@ import {
   classifyMysqlType,
   collectCatalogPatternMatches,
   columnAllowed,
-  escapeRegex,
   formatDripDbUri,
   isBroadWildcardGlob,
   matchesGlob,
@@ -652,6 +651,9 @@ export class MysqlEngine {
         requestCancel: async () => false,
         forceDestroy: () => this.destroyPoolConn(conn),
       });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedEnd(
         () => conn.end(),
@@ -697,21 +699,26 @@ export class MysqlEngine {
       }
     }
     const sql = buildTimedSelectSql(
-      "SELECT SCHEMA_NAME AS name FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') ORDER BY SCHEMA_NAME",
+      "SCHEMA_NAME AS name FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') ORDER BY SCHEMA_NAME",
       catalogTimeoutMs,
       isMariaDb
     );
-    const [rows] = await this.runManagedPoolQuery<[mysql.RowDataPacket[], unknown]>(
-      pool,
-      sql,
-      [],
-      catalogTimeoutMs,
-      connectTimeoutMs,
-      "dripgrepDb.catalogTimeoutMs"
-    );
-    return rows
-      .map((r) => String(r.name ?? ""))
-      .filter((n) => n.length > 0);
+    try {
+      const [rows] = await this.runManagedPoolQuery<[mysql.RowDataPacket[], unknown]>(
+        pool,
+        sql,
+        [],
+        catalogTimeoutMs,
+        connectTimeoutMs,
+        "dripgrepDb.catalogTimeoutMs"
+      );
+      return rows
+        .map((r) => String(r.name ?? ""))
+        .filter((n) => n.length > 0);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
   }
 
   public async loadCatalog(
@@ -1679,7 +1686,23 @@ export class MysqlEngine {
     };
 
     const start = performance.now();
+    let cancelledDuringConnect = false;
     try {
+      if (token) {
+        if (token.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        cancelSub = token.onCancellationRequested(() => {
+          if (!conn) {
+            cancelledDuringConnect = true;
+            return;
+          }
+          const threadId = conn.threadId;
+          const cancelPool = this.getPool(params, connectTimeoutMs);
+          void this.cancelConnection(cancelPool, threadId).finally(destroyOnce);
+        });
+      }
+
       conn = await acquireWithTimeout(
         () =>
           mysql.createConnection({
@@ -1714,15 +1737,8 @@ export class MysqlEngine {
         // Prevent unhandled 'error' events from crashing the extension host.
       });
 
-      if (token) {
-        if (token.isCancellationRequested) {
-          throw new Error("SQL execution cancelled.");
-        }
-        const threadId = conn.threadId;
-        cancelSub = token.onCancellationRequested(() => {
-          const cancelPool = this.getPool(params, connectTimeoutMs);
-          void this.cancelConnection(cancelPool, threadId).finally(destroyOnce);
-        });
+      if (cancelledDuringConnect || token?.isCancellationRequested) {
+        throw new Error("SQL execution cancelled.");
       }
 
       const execute = async (): Promise<ExecuteUserSqlResult> => {
@@ -1813,5 +1829,3 @@ export class MysqlEngine {
     }
   }
 }
-
-export { escapeRegex };

@@ -344,8 +344,8 @@ describe("connectionPrompts", () => {
     );
   });
 
-  it("promptConfigureExtraSearchDatabases excludes default DB and clears extras when none selected", async () => {
-    const { deps, store } = makeDeps([baseMysql]);
+  it("promptConfigureExtraSearchDatabases excludes default DB, closes removed pools, and clears extras", async () => {
+    const { deps, store, mysqlEngine } = makeDeps([baseMysql]);
     mockUi.quickPickQueue.push([]); // deselect all
 
     await promptConfigureExtraSearchDatabases(baseMysql, deps);
@@ -361,6 +361,31 @@ describe("connectionPrompts", () => {
         description: undefined,
       },
     ]);
+    expect(mysqlEngine.closePool).toHaveBeenCalledWith("c1", "analytics");
     expect(store.map.get("c1")?.extraSearchDatabases).toBeUndefined();
+  });
+
+  it("promptEditConnectionDetails clears stale TLS pin when leaving pin-cert, preserves concurrent allowWrite, and scrubs error passwords", async () => {
+    const { deps, store, mysqlEngine } = makeDeps([baseMysql]);
+    mysqlEngine.testConnection.mockImplementationOnce(async (p: DbConnectionParams) => {
+      // Simulate concurrent allowWrite toggle while testConnection is running.
+      store.map.set("c1", { ...store.map.get("c1")!, allowWrite: true });
+      throw new Error(`access denied for password ${p.password}`);
+    });
+    mockUi.inputBoxQueue.push("Edited", "other-host.local", "3306", "appdb", "dev");
+    mockUi.quickPickQueue.push(
+      (items: Array<{ value?: boolean }>) => items.find((i) => i.value === true),
+      (items: Array<{ mode?: string }>) => items.find((i) => i.mode === "require")
+    );
+    mockUi.errorQueue.push("Save Anyway");
+
+    await promptEditConnectionDetails(baseMysql, deps);
+    expect(mockUi.errorMessages[0]).toContain("[REDACTED]");
+    expect(mockUi.errorMessages[0]).not.toContain("pw-c1");
+    const saved = store.map.get("c1")!;
+    expect(saved.ssl).toBe("require");
+    expect(saved.sslCertFingerprint256).toBeUndefined();
+    expect(saved.sslCertSummary).toBeUndefined();
+    expect(saved.allowWrite).toBe(true);
   });
 });

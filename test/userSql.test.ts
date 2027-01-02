@@ -328,4 +328,37 @@ describe("user SQL guardrails and normalization", () => {
     await mysql.disposeAll();
     await pg.disposeAll();
   });
+
+  it("blocks dot-qualified, quoted-identifier, dynamic SQL, and side-effect RO escapes while allowing benign queries", () => {
+    // Dot-qualified escapes
+    expect(containsReadOnlyEscape("SET @@session.transaction_read_only = 0; DELETE FROM t;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SET @@local.tx_read_only = 0; SELECT 1;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SET @@global.read_only = 0; SELECT 1;", "mysql")).toBe(true);
+    expect(
+      containsReadOnlyEscape("SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false);", "postgres")
+    ).toBe(true);
+    expect(
+      isReadOnlySql("SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)", "postgres")
+    ).toBe(false);
+
+    // Quoted GUC identifiers
+    expect(containsReadOnlyEscape('SET "default_transaction_read_only" = off; DELETE FROM t;', "postgres")).toBe(true);
+    expect(containsReadOnlyEscape('SET "transaction_read_only" = off;', "postgres")).toBe(true);
+    expect(containsReadOnlyEscape("SET @@session.`transaction_read_only` = 0;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape('SELECT "pg_catalog"."set_config"(\'a\', \'b\', false);', "postgres")).toBe(true);
+
+    // Dynamic SQL & non-transactional side-effect statements
+    expect(containsReadOnlyEscape("SET @q = 'SELECT 1'; PREPARE p FROM @q; EXECUTE p;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("DO $$ BEGIN RAISE NOTICE 'hi'; END $$;", "postgres")).toBe(true);
+    expect(containsReadOnlyEscape("CALL my_proc();", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SELECT 1 INTO OUTFILE '/tmp/x';", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("COPY t TO PROGRAM 'id';", "postgres")).toBe(true);
+    expect(containsReadOnlyEscape("SET GLOBAL max_connections = 10;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("KILL 123;", "mysql")).toBe(true);
+
+    // Benign RO multi-statement scripts remain allowed
+    expect(containsReadOnlyEscape("SET @v = 1; SELECT 'transaction_read_only', @v;", "mysql")).toBe(false);
+    expect(containsReadOnlyEscape("SET work_mem = '8MB'; SELECT 'set_config' AS label;", "postgres")).toBe(false);
+    expect(containsReadOnlyEscape("SELECT 1; -- SET GLOBAL read_only = 0", "mysql")).toBe(false);
+  });
 });

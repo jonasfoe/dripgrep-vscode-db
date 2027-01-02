@@ -541,6 +541,9 @@ export class PostgresEngine {
         requestCancel: async () => false,
         forceDestroy: destroyStream,
       });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedEnd(() => client.end(), destroyStream);
     }
@@ -582,9 +585,10 @@ export class PostgresEngine {
         "dripgrepDb.catalogTimeoutMs"
       );
       return res.rows.map((r) => String(r.name ?? "")).filter((n) => n.length > 0);
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         () => client.query("ROLLBACK"),
@@ -1331,9 +1335,10 @@ export class PostgresEngine {
         },
         safeTimeout
       );
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         () => client.query("ROLLBACK"),
@@ -1393,9 +1398,10 @@ export class PostgresEngine {
         },
         safeTimeout
       );
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         () => client.query("ROLLBACK"),
@@ -1475,9 +1481,10 @@ export class PostgresEngine {
         },
         safeTimeout
       );
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         () => client.query("ROLLBACK"),
@@ -1547,9 +1554,10 @@ export class PostgresEngine {
         },
         safeTimeout
       );
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         () => client.query("ROLLBACK"),
@@ -1648,7 +1656,22 @@ export class PostgresEngine {
     };
 
     const start = performance.now();
+    let backendPid: number | undefined;
     try {
+      if (token) {
+        if (token.isCancellationRequested) {
+          throw new Error("SQL execution cancelled.");
+        }
+        cancelSub = token.onCancellationRequested(() => {
+          if (backendPid === undefined) {
+            destroyStream();
+            return;
+          }
+          const cancelPool = this.getPool(params, connectTimeoutMs);
+          void this.cancelBackend(cancelPool, backendPid).finally(destroyStream);
+        });
+      }
+
       await acquireWithTimeout(
         () => client.connect(),
         connectTimeoutMs,
@@ -1663,18 +1686,10 @@ export class PostgresEngine {
           )
       );
       const pid = (client as unknown as { processID?: number | null }).processID;
-      const backendPid = typeof pid === "number" && pid > 0 ? pid : undefined;
+      backendPid = typeof pid === "number" && pid > 0 ? pid : undefined;
 
-      if (token) {
-        if (token.isCancellationRequested) {
-          throw new Error("SQL execution cancelled.");
-        }
-        cancelSub = token.onCancellationRequested(() => {
-          const cancelPool = this.getPool(params, connectTimeoutMs);
-          void this.cancelBackend(cancelPool, backendPid).finally(() => {
-            void endOnce();
-          });
-        });
+      if (token?.isCancellationRequested) {
+        throw new Error("SQL execution cancelled.");
       }
 
       const execute = async (): Promise<ExecuteUserSqlResult> => {
@@ -1714,9 +1729,7 @@ export class PostgresEngine {
               this.getPool(params, connectTimeoutMs),
               backendPid
             ),
-          forceDestroy: () => {
-            void endOnce();
-          },
+          forceDestroy: destroyStream,
         });
       }
       return await execute();

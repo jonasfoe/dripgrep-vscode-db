@@ -78,7 +78,12 @@ export function acquireWithTimeout<T>(
   acquireFn: () => Promise<T>,
   timeoutMs: number,
   releaseLate: (conn: T) => void,
-  onTimeoutError: () => Error
+  onTimeoutError: () => Error,
+  cancelToken?: {
+    readonly isCancellationRequested: boolean;
+    onCancellationRequested(listener: () => void): { dispose(): void };
+  },
+  onCancelledError: () => Error = () => new Error("SQL execution cancelled.")
 ): Promise<T> {
   const safeMs = clampFiniteInt(
     timeoutMs,
@@ -87,12 +92,29 @@ export function acquireWithTimeout<T>(
     MAX_TIMEOUT_MS
   );
   return new Promise<T>((resolve, reject) => {
+    if (cancelToken?.isCancellationRequested) {
+      reject(onCancelledError());
+      return;
+    }
     let settled = false;
+    let cancelSub: { dispose(): void } | undefined;
+    const cleanup = () => {
+      clearTimeout(timer);
+      cancelSub?.dispose();
+      cancelSub = undefined;
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(onTimeoutError());
     }, safeMs);
+    cancelSub = cancelToken?.onCancellationRequested(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(onCancelledError());
+    });
 
     let acquirePromise: Promise<T>;
     try {
@@ -100,7 +122,7 @@ export function acquireWithTimeout<T>(
     } catch (syncErr) {
       if (!settled) {
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         reject(syncErr);
       }
       return;
@@ -112,18 +134,18 @@ export function acquireWithTimeout<T>(
           try {
             releaseLate(conn);
           } catch {
-            // Ignore late release failures after timeout.
+            // Ignore late release failures after timeout/cancel.
           }
           return;
         }
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(conn);
       },
       (err) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         reject(err);
       }
     );

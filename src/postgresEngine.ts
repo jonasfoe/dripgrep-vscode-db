@@ -20,12 +20,11 @@ import {
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
-  DEFAULT_USER_SQL_TIMEOUT_MS,
   EXACT_COUNT_MAX_ESTIMATE,
   formatMatchValue,
   isReadOnlySql,
   MAX_CACHED_POOLS,
-  MAX_USER_SQL_TIMEOUT_MS,
+  normalizeUserSqlTimeoutMs,
   poolCacheKey,
   poolKeyConnId,
   QUERY_CONCURRENCY,
@@ -291,7 +290,7 @@ export class PostgresEngine {
       max: 5,
       keepAlive: true,
       keepAliveInitialDelayMillis: 15_000,
-      options: "-c default_transaction_read_only=on",
+      options: "-c default_transaction_read_only=on -c standard_conforming_strings=on",
       types: CUSTOM_PG_TYPES,
     });
     pool.on("error", () => {
@@ -502,6 +501,9 @@ export class PostgresEngine {
       keepAlive: true,
       keepAliveInitialDelayMillis: 15_000,
     });
+    client.on("error", () => {
+      // Prevent unhandled 'error' events from crashing the extension host.
+    });
     const destroyStream = () => {
       try {
         (
@@ -513,8 +515,18 @@ export class PostgresEngine {
         // ignore destroy errors
       }
     };
-    await client.connect();
     try {
+      await acquireWithTimeout(
+        () => client.connect(),
+        connectTimeoutMs,
+        () => destroyStream(),
+        () =>
+          formatConnectTimeoutError(
+            connectTimeoutMs,
+            "postgres",
+            "testing connection"
+          )
+      );
       return await raceWithCancelGrace({
         fn: async () => {
           await client.query(`SET statement_timeout = ${catalogTimeoutMs}`);
@@ -1138,18 +1150,23 @@ export class PostgresEngine {
     params: DbConnectionParams,
     opts?: EngineTimeoutOptions
   ): Promise<RemoteSchemaInfo> {
-    const catalog = await this.loadCatalog(params, false, opts);
-    return {
-      tables: catalog.tables.map((t) => ({
-        name: t.name,
-        rowCount: t.exactRowCount ?? t.estimatedRows,
-        rowCountEstimated: t.exactRowCount === undefined,
-        columns: t.columns.map((c) => ({
-          name: c.column,
-          type: c.columnType || c.dataType,
+    try {
+      const catalog = await this.loadCatalog(params, false, opts);
+      return {
+        tables: catalog.tables.map((t) => ({
+          name: t.name,
+          rowCount: t.exactRowCount ?? t.estimatedRows,
+          rowCountEstimated: t.exactRowCount === undefined,
+          columns: t.columns.map((c) => ({
+            name: c.column,
+            type: c.columnType || c.dataType,
+          })),
         })),
-      })),
-    };
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
   }
 
   public async getTableData(
@@ -1608,12 +1625,7 @@ export class PostgresEngine {
       100,
       MAX_TIMEOUT_MS
     );
-    const rawTimeout =
-      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
-        ? Math.floor(opts.timeoutMs)
-        : DEFAULT_USER_SQL_TIMEOUT_MS;
-    const effectiveTimeoutMs =
-      rawTimeout <= 0 ? 0 : Math.max(500, Math.min(rawTimeout, MAX_USER_SQL_TIMEOUT_MS));
+    const effectiveTimeoutMs = normalizeUserSqlTimeoutMs(opts.timeoutMs);
 
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
     const client = new Client({
@@ -1624,7 +1636,12 @@ export class PostgresEngine {
       password: params.password,
       ...pgTls,
       connectionTimeoutMillis: connectTimeoutMs,
-      ...(opts.readOnly ? { options: "-c default_transaction_read_only=on" } : {}),
+      ...(opts.readOnly
+        ? {
+            options:
+              "-c default_transaction_read_only=on -c standard_conforming_strings=on",
+          }
+        : {}),
       types: CUSTOM_PG_TYPES,
     });
     client.on("error", () => {
@@ -1683,7 +1700,8 @@ export class PostgresEngine {
             connectTimeoutMs,
             "postgres",
             "opening dedicated SQL connection"
-          )
+          ),
+        token
       );
       const pid = (client as unknown as { processID?: number | null }).processID;
       backendPid = typeof pid === "number" && pid > 0 ? pid : undefined;

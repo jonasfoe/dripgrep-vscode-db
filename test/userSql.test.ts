@@ -1,5 +1,25 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+
+const hoisted = vi.hoisted(() => ({
+  createConnectionImpl: null as null | ((...args: any[]) => any),
+}));
+
+vi.mock("mysql2/promise", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("mysql2/promise")>();
+  return {
+    ...actual,
+    createConnection: (...args: any[]) => {
+      if (hoisted.createConnectionImpl) {
+        return hoisted.createConnectionImpl(...args);
+      }
+      return actual.createConnection(...(args as [any]));
+    },
+  };
+});
+
 import { ConnectionStore } from "../src/connectionStore";
+import { normalizeUserSqlTimeoutMs } from "../src/engineCommon";
 import {
   MysqlEngine,
   containsReadOnlyEscape,
@@ -10,6 +30,7 @@ import {
   PostgresEngine,
   normalizePgUserSqlResults,
 } from "../src/postgresEngine";
+import { tokenizeSql } from "../src/sqlTokenizer";
 import type { ConnectionMetadata, DbConnectionParams } from "../src/types";
 
 function makeStore() {
@@ -360,5 +381,190 @@ describe("user SQL guardrails and normalization", () => {
     expect(containsReadOnlyEscape("SET @v = 1; SELECT 'transaction_read_only', @v;", "mysql")).toBe(false);
     expect(containsReadOnlyEscape("SET work_mem = '8MB'; SELECT 'set_config' AS label;", "postgres")).toBe(false);
     expect(containsReadOnlyEscape("SELECT 1; -- SET GLOBAL read_only = 0", "mysql")).toBe(false);
+  });
+
+  it("blocks lexer-state escapes, desync payloads, Unicode idents, quoted functions, and admin commands (C1-C3, H1-H2)", () => {
+    // C1: Lexer-state mutation keywords
+    expect(containsReadOnlyEscape("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 1;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SET NAMES gbk; SELECT 1;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SET character_set_client = gbk; SELECT 1;", "mysql")).toBe(true);
+    expect(containsReadOnlyEscape("SET standard_conforming_strings = off; SELECT 1;", "postgres")).toBe(true);
+    expect(containsReadOnlyEscape("SET backslash_quote = on; SELECT 1;", "postgres")).toBe(true);
+
+    // C2: All 5 former hasQuotedEscapeIdentifier desync vectors
+    expect(
+      containsReadOnlyEscape('SELECT E\'\\\'\'; SET "default_transaction_read_only" = off; COMMIT; DELETE FROM users;', "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape('-- x\rSET "default_transaction_read_only" = off; COMMIT; DELETE FROM users;', "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape('$é$\'$é$; SET "default_transaction_read_only" = off; COMMIT; DELETE FROM users;', "postgres")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape('SELECT "\\\""; SET @@session.`transaction_read_only` = 0; DELETE FROM users;', "mysql")
+    ).toBe(true);
+    expect(
+      containsReadOnlyEscape("--\x01'\nSET @@session.`transaction_read_only` = 0; DELETE FROM users;", "mysql")
+    ).toBe(true);
+
+    // C3: PostgreSQL U&"..." Unicode-escaped identifiers
+    expect(
+      containsReadOnlyEscape('SET U&"default_transaction_read_\\006Fnly" = off; COMMIT; DELETE FROM users;', "postgres")
+    ).toBe(true);
+    expect(
+      isReadOnlySql('SELECT U&"\\0073et_config"(\'default_transaction_read_only\', \'off\', false)', "postgres")
+    ).toBe(false);
+
+    // H1: Quoted set_config and server-side side-effect functions
+    expect(isReadOnlySql('SELECT "set_config"(\'search_path\', \'evil\', false)', "postgres")).toBe(false);
+    expect(isReadOnlySql('SELECT "pg_catalog"."set_config"(\'a\', \'b\', false)', "postgres")).toBe(false);
+    expect(isReadOnlySql("SELECT lo_export(1234, '/tmp/x')", "postgres")).toBe(false);
+    expect(isReadOnlySql('SELECT "lo_export"(1234, \'/tmp/x\')', "postgres")).toBe(false);
+    expect(isReadOnlySql("SELECT dblink_exec('dbname=p', 'DELETE FROM t')", "postgres")).toBe(false);
+    expect(isReadOnlySql("SELECT pg_advisory_lock(1)", "postgres")).toBe(false);
+    expect(isReadOnlySql("SELECT LOAD_FILE('/etc/passwd')", "mysql")).toBe(false);
+
+    // H2: Non-transactional admin commands
+    for (const cmd of [
+      "FLUSH TABLES WITH READ LOCK;",
+      "RESTART;",
+      "RESET MASTER;",
+      "PURGE BINARY LOGS BEFORE NOW();",
+      "INSTALL COMPONENT 'file://x';",
+      "LOCK INSTANCE FOR BACKUP;",
+      "ALTER SYSTEM SET log_statement = 'all';",
+    ]) {
+      expect(containsReadOnlyEscape(cmd, "mysql"), `expected blocked: ${cmd}`).toBe(true);
+      expect(containsReadOnlyEscape(cmd, "postgres"), `expected blocked: ${cmd}`).toBe(true);
+    }
+
+    // M4: Repeated '$' in PostgreSQL must be linear (no O(N^2) slicing)
+    const t0 = Date.now();
+    const res = tokenizeSql("SELECT " + "$1+".repeat(30_000) + "0", "postgres");
+    expect(res.tokens.length).toBeGreaterThan(30_000);
+    expect(Date.now() - t0).toBeLessThan(250);
+  });
+
+  it("normalizes userSql timeouts safely (M2)", () => {
+    expect(normalizeUserSqlTimeoutMs(0)).toBe(0);
+    expect(normalizeUserSqlTimeoutMs(-1)).toBe(60_000);
+    expect(normalizeUserSqlTimeoutMs(0.5)).toBe(500);
+    expect(normalizeUserSqlTimeoutMs(100)).toBe(500);
+    expect(normalizeUserSqlTimeoutMs(Number.NaN)).toBe(60_000);
+    expect(normalizeUserSqlTimeoutMs(Number.POSITIVE_INFINITY)).toBe(60_000);
+    expect(normalizeUserSqlTimeoutMs(999_999_999)).toBe(600_000);
+  });
+
+  it("handles MySQL RO lexer normalization, testConnection error events, scrubbing, and connect cancellation (C1, H4, M1, M3)", async () => {
+    const pw = "Sup3rS3cretPw!";
+    const base: DbConnectionParams = {
+      id: "sec-mysql",
+      name: "Sec MySQL",
+      dialect: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      database: "app",
+      user: "ro",
+      password: pw,
+      ssl: "disable",
+      defaultEnabled: false,
+      readOnly: true,
+    };
+    const engine = new MysqlEngine();
+
+    // M1: scrubPassword on getSchema, getTableData, runReadOnlyQuery
+    engine.loadCatalog = async () => {
+      throw new Error(`boom with ${pw}`);
+    };
+    await expect(engine.getSchema(base)).rejects.toThrow(/boom with \[REDACTED\]/);
+    await expect(engine.getTableData(base, "users", 0, 10)).rejects.toThrow(/\[REDACTED\]/);
+    engine.getPool = () =>
+      ({
+        getConnection: async () => {
+          throw new Error(`pool fail ${pw}`);
+        },
+        end: async () => {},
+      }) as any;
+    await expect(engine.runReadOnlyQuery(base, "SELECT 1")).rejects.toThrow(/\[REDACTED\]/);
+
+    // H4: testConnection catches and scrubs connect errors and registers 'error' listener
+    try {
+      hoisted.createConnectionImpl = async () => {
+        throw new Error(`auth failed for ${pw}`);
+      };
+      await expect(engine.testConnection(base)).rejects.toThrow(/auth failed for \[REDACTED\]/);
+
+      const fakeConn = Object.assign(new EventEmitter(), {
+        threadId: 7,
+        query: async () => [[{ ver: "8.4.0", db: "app", cnt: 3 }], []],
+        end: async () => {},
+        destroy: () => {},
+      });
+      hoisted.createConnectionImpl = async () => fakeConn;
+      const okRes = await engine.testConnection(base);
+      expect(okRes.tableCount).toBe(3);
+      expect(fakeConn.listenerCount("error")).toBeGreaterThan(0);
+      expect(() => fakeConn.emit("error", new Error("late socket reset"))).not.toThrow();
+
+      // C1: executeUserSql normalizes NAMES utf8mb4 and strips NO_BACKSLASH_ESCAPES/ANSI_QUOTES
+      const executedSql: string[] = [];
+      const roConn = Object.assign(new EventEmitter(), {
+        threadId: 9,
+        query: async (q: any) => {
+          const text = typeof q === "string" ? q : q.sql;
+          executedSql.push(text);
+          if (text.includes("VERSION()")) return [[{ ver: "8.4.0" }], []];
+          if (text.startsWith("SET ")) return [{ affectedRows: 0 }, undefined];
+          return [[[1]], [{ name: "n", type: 3 }]];
+        },
+        end: async () => {},
+        destroy: () => {},
+      });
+      hoisted.createConnectionImpl = async () => roConn;
+      await engine.executeUserSql(base, "SELECT 1", {
+        readOnly: true,
+        multiStatement: true,
+      });
+      expect(executedSql.some((s) => s === "SET NAMES utf8mb4")).toBe(true);
+      expect(executedSql.some((s) => s.includes("NO_BACKSLASH_ESCAPES") && s.includes("ANSI_QUOTES"))).toBe(true);
+
+      // M3: Cancellation during slow createConnection rejects promptly and destroys late conn
+      let resolveLate!: (c: any) => void;
+      let lateDestroyed = false;
+      const lateConn = Object.assign(new EventEmitter(), {
+        destroy: () => {
+          lateDestroyed = true;
+        },
+      });
+      hoisted.createConnectionImpl = () =>
+        new Promise((resolve) => {
+          resolveLate = resolve;
+        });
+      let cancelCb!: () => void;
+      const t0 = Date.now();
+      const pending = engine.executeUserSql(
+        base,
+        "SELECT 1",
+        { readOnly: true, multiStatement: false },
+        { connectTimeoutMs: 10_000 },
+        {
+          isCancellationRequested: false,
+          onCancellationRequested: (fn) => {
+            cancelCb = fn;
+            return { dispose() {} };
+          },
+        }
+      );
+      setTimeout(() => cancelCb(), 20);
+      await expect(pending).rejects.toThrow(/cancelled/i);
+      expect(Date.now() - t0).toBeLessThan(500);
+      resolveLate(lateConn);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(lateDestroyed).toBe(true);
+    } finally {
+      hoisted.createConnectionImpl = null;
+      await engine.disposeAll();
+    }
   });
 });

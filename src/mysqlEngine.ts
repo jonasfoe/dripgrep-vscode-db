@@ -24,7 +24,7 @@ import {
   formatMatchValue,
   isReadOnlySql,
   MAX_CACHED_POOLS,
-  MAX_USER_SQL_TIMEOUT_MS,
+  normalizeUserSqlTimeoutMs,
   poolCacheKey,
   poolKeyConnId,
   QUERY_CONCURRENCY,
@@ -608,22 +608,27 @@ export class MysqlEngine {
       500,
       MAX_TIMEOUT_MS
     );
-    const conn = await mysql.createConnection({
-      host: params.host,
-      port: params.port,
-      ...(params.database ? { database: params.database } : {}),
-      user: params.user,
-      password: params.password,
-      ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
-      ...(params.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
-      connectTimeout: connectTimeoutMs,
-      enableKeepAlive: true,
-      keepAliveInitialDelay: 15_000,
-    } as mysql.ConnectionOptions);
+    let conn: mysql.Connection | null = null;
     try {
+      conn = await mysql.createConnection({
+        host: params.host,
+        port: params.port,
+        ...(params.database ? { database: params.database } : {}),
+        user: params.user,
+        password: params.password,
+        ssl: buildMysqlTlsOptions(params.ssl, params.sslCertFingerprint256),
+        ...(params.ssl === "disable" ? { allowPublicKeyRetrieval: true } : {}),
+        connectTimeout: connectTimeoutMs,
+        enableKeepAlive: true,
+        keepAliveInitialDelay: 15_000,
+      } as mysql.ConnectionOptions);
+      conn.on?.("error", () => {
+        // Prevent unhandled 'error' events from crashing the extension host.
+      });
+      const activeConn = conn;
       return await raceWithCancelGrace({
         fn: async () => {
-          const [verRows] = await conn.query<mysql.RowDataPacket[]>(
+          const [verRows] = await activeConn.query<mysql.RowDataPacket[]>(
             "SELECT VERSION() AS ver, DATABASE() AS db"
           );
           const versionStr = String(verRows[0]?.ver ?? "unknown");
@@ -635,7 +640,7 @@ export class MysqlEngine {
               tableCount: 0,
             };
           }
-          const [cntRows] = await conn.query<mysql.RowDataPacket[]>(
+          const [cntRows] = await activeConn.query<mysql.RowDataPacket[]>(
             "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')",
             [params.database]
           );
@@ -649,16 +654,19 @@ export class MysqlEngine {
         dialect: "mysql",
         settingName: "dripgrepDb.catalogTimeoutMs",
         requestCancel: async () => false,
-        forceDestroy: () => this.destroyPoolConn(conn),
+        forceDestroy: () => this.destroyPoolConn(activeConn),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubPassword(msg, params.password));
     } finally {
-      await runWithBoundedEnd(
-        () => conn.end(),
-        () => this.destroyPoolConn(conn)
-      );
+      if (conn) {
+        const activeConn = conn;
+        await runWithBoundedEnd(
+          () => activeConn.end(),
+          () => this.destroyPoolConn(activeConn)
+        );
+      }
     }
   }
 
@@ -1232,21 +1240,55 @@ export class MysqlEngine {
     params: MysqlConnectionParams,
     opts?: EngineTimeoutOptions
   ): Promise<RemoteSchemaInfo> {
-    const catalog = await this.loadCatalog(params, false, opts);
-    return {
-      tables: catalog.tables.map((t) => ({
-        name: t.name,
-        rowCount: t.exactRowCount ?? t.estimatedRows,
-        rowCountEstimated: t.exactRowCount === undefined,
-        columns: t.columns.map((c) => ({
-          name: c.column,
-          type: c.columnType || c.dataType,
+    try {
+      const catalog = await this.loadCatalog(params, false, opts);
+      return {
+        tables: catalog.tables.map((t) => ({
+          name: t.name,
+          rowCount: t.exactRowCount ?? t.estimatedRows,
+          rowCountEstimated: t.exactRowCount === undefined,
+          columns: t.columns.map((c) => ({
+            name: c.column,
+            type: c.columnType || c.dataType,
+          })),
         })),
-      })),
-    };
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
   }
 
   public async getTableData(
+    params: MysqlConnectionParams,
+    table: string,
+    page: number,
+    pageSize: number,
+    sortCol?: string,
+    sortDir?: "ASC" | "DESC",
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    where?: RemoteWhereFilter,
+    opts?: EngineTimeoutOptions
+  ): Promise<RemoteQueryResult> {
+    try {
+      return await this.getTableDataInternal(
+        params,
+        table,
+        page,
+        pageSize,
+        sortCol,
+        sortDir,
+        timeoutMs,
+        where,
+        opts
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
+  }
+
+  private async getTableDataInternal(
     params: MysqlConnectionParams,
     table: string,
     page: number,
@@ -1436,35 +1478,40 @@ export class MysqlEngine {
     timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
     opts?: EngineTimeoutOptions
   ): Promise<number> {
-    const catalog = await this.loadCatalog(params, false, opts);
-    const tableInfo = catalog.tables.find((t) => t.name === table);
-    if (!tableInfo) {
-      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
-    }
+    try {
+      const catalog = await this.loadCatalog(params, false, opts);
+      const tableInfo = catalog.tables.find((t) => t.name === table);
+      if (!tableInfo) {
+        throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+      }
 
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    const pool = this.getPool(params, connectTimeoutMs);
-    const isMariaDb = this.serverFlavors.get(params.id) === true;
-    const qTable = quoteMysqlIdent(tableInfo.name);
-    const [cntRows] = await this.runManagedPoolQuery<
-      [mysql.RowDataPacket[], mysql.FieldPacket[]]
-    >(
-      pool,
-      {
-        sql: buildTimedSelectSql(
-          `COUNT(*) AS cnt FROM ${qTable}`,
-          timeoutMs,
-          isMariaDb
-        ),
-      },
-      undefined,
-      timeoutMs,
-      connectTimeoutMs
-    );
-    const count = Number(cntRows[0]?.cnt ?? 0);
-    tableInfo.exactRowCount = count;
-    return count;
+      const connectTimeoutMs =
+        opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+      const pool = this.getPool(params, connectTimeoutMs);
+      const isMariaDb = this.serverFlavors.get(params.id) === true;
+      const qTable = quoteMysqlIdent(tableInfo.name);
+      const [cntRows] = await this.runManagedPoolQuery<
+        [mysql.RowDataPacket[], mysql.FieldPacket[]]
+      >(
+        pool,
+        {
+          sql: buildTimedSelectSql(
+            `COUNT(*) AS cnt FROM ${qTable}`,
+            timeoutMs,
+            isMariaDb
+          ),
+        },
+        undefined,
+        timeoutMs,
+        connectTimeoutMs
+      );
+      const count = Number(cntRows[0]?.cnt ?? 0);
+      tableInfo.exactRowCount = count;
+      return count;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
   }
 
   public async describeTable(
@@ -1473,39 +1520,44 @@ export class MysqlEngine {
     timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
     opts?: EngineTimeoutOptions
   ): Promise<RemoteQueryResult> {
-    const catalog = await this.loadCatalog(params, false, opts);
-    const tableInfo = catalog.tables.find((t) => t.name === table);
-    if (!tableInfo) {
-      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    try {
+      const catalog = await this.loadCatalog(params, false, opts);
+      const tableInfo = catalog.tables.find((t) => t.name === table);
+      if (!tableInfo) {
+        throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+      }
+
+      const connectTimeoutMs =
+        opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+      const pool = this.getPool(params, connectTimeoutMs);
+      const start = performance.now();
+      const [rows, fields] = await this.runManagedPoolQuery<
+        [mysql.RowDataPacket[], mysql.FieldPacket[]]
+      >(
+        pool,
+        {
+          sql: `DESCRIBE ${quoteMysqlIdent(tableInfo.name)}`,
+          rowsAsArray: true,
+        },
+        undefined,
+        timeoutMs,
+        connectTimeoutMs
+      );
+      const timeMs = Math.round(performance.now() - start);
+      const arrayRows = (rows as unknown as unknown[][]).map((r) =>
+        r.map(sanitizeCellValue)
+      );
+
+      return {
+        columns: extractColumns(fields),
+        rows: arrayRows,
+        totalRows: arrayRows.length,
+        timeMs,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     }
-
-    const connectTimeoutMs =
-      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    const pool = this.getPool(params, connectTimeoutMs);
-    const start = performance.now();
-    const [rows, fields] = await this.runManagedPoolQuery<
-      [mysql.RowDataPacket[], mysql.FieldPacket[]]
-    >(
-      pool,
-      {
-        sql: `DESCRIBE ${quoteMysqlIdent(tableInfo.name)}`,
-        rowsAsArray: true,
-      },
-      undefined,
-      timeoutMs,
-      connectTimeoutMs
-    );
-    const timeMs = Math.round(performance.now() - start);
-    const arrayRows = (rows as unknown as unknown[][]).map((r) =>
-      r.map(sanitizeCellValue)
-    );
-
-    return {
-      columns: extractColumns(fields),
-      rows: arrayRows,
-      totalRows: arrayRows.length,
-      timeMs,
-    };
   }
 
   public async runReadOnlyQuery(
@@ -1524,7 +1576,13 @@ export class MysqlEngine {
       opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const pool = this.getPool(params, connectTimeoutMs);
     let isMariaDb = this.serverFlavors.get(params.id);
-    const conn = await this.acquireConnection(pool, connectTimeoutMs);
+    let conn: mysql.PoolConnection;
+    try {
+      conn = await this.acquireConnection(pool, connectTimeoutMs);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
     const start = performance.now();
     const safeTimeoutMs = clampFiniteInt(
       timeoutMs,
@@ -1600,9 +1658,10 @@ export class MysqlEngine {
         requestCancel: () => this.cancelConnection(pool, conn.threadId),
         forceDestroy: destroyOnce,
       });
-    } catch (err) {
+    } catch (err: unknown) {
       tainted = true;
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
     } finally {
       await runWithBoundedRollback(
         async () => {
@@ -1665,12 +1724,7 @@ export class MysqlEngine {
       100,
       MAX_TIMEOUT_MS
     );
-    const rawTimeout =
-      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
-        ? Math.floor(opts.timeoutMs)
-        : DEFAULT_USER_SQL_TIMEOUT_MS;
-    const effectiveTimeoutMs =
-      rawTimeout <= 0 ? 0 : Math.max(500, Math.min(rawTimeout, MAX_USER_SQL_TIMEOUT_MS));
+    const effectiveTimeoutMs = normalizeUserSqlTimeoutMs(opts.timeoutMs);
 
     let conn: mysql.Connection | null = null;
     let cancelSub: { dispose(): void } | undefined;
@@ -1731,7 +1785,8 @@ export class MysqlEngine {
             connectTimeoutMs,
             "mysql",
             "opening dedicated SQL connection"
-          )
+          ),
+        token
       );
       conn.on?.("error", () => {
         // Prevent unhandled 'error' events from crashing the extension host.
@@ -1771,6 +1826,10 @@ export class MysqlEngine {
         }
 
         if (opts.readOnly) {
+          await conn!.query("SET NAMES utf8mb4");
+          await conn!.query(
+            "SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(REPLACE(REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','), ',ANSI_QUOTES,', ','), ',,', ','))"
+          );
           try {
             await conn!.query("SET SESSION transaction_read_only = 1");
           } catch {

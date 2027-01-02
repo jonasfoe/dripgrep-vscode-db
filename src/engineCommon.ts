@@ -26,6 +26,23 @@ export {
 
 export const DEFAULT_USER_SQL_TIMEOUT_MS = 60_000;
 export const MAX_USER_SQL_TIMEOUT_MS = 600_000;
+
+export function normalizeUserSqlTimeoutMs(timeoutMs: unknown): number {
+  if (timeoutMs === 0) {
+    return 0;
+  }
+  if (
+    typeof timeoutMs === "number" &&
+    Number.isFinite(timeoutMs) &&
+    timeoutMs > 0
+  ) {
+    return Math.max(
+      500,
+      Math.min(Math.floor(timeoutMs), MAX_USER_SQL_TIMEOUT_MS)
+    );
+  }
+  return DEFAULT_USER_SQL_TIMEOUT_MS;
+}
 export const MAX_CACHED_POOLS = 16;
 export const CATALOG_TTL_MS = 5 * 60 * 1000;
 export const QUERY_CONCURRENCY = 3;
@@ -201,6 +218,35 @@ const FORBIDDEN_READ_ONLY_KEYWORDS = new Set([
   "SET_CONFIG",
 ]);
 
+const DANGEROUS_READ_ONLY_FUNCTIONS = new Set([
+  "SET_CONFIG",
+  "LOAD_FILE",
+  "LO_EXPORT",
+  "LO_IMPORT",
+  "PG_READ_FILE",
+  "PG_READ_BINARY_FILE",
+  "PG_LS_DIR",
+  "PG_LS_LOGDIR",
+  "PG_LS_WALDIR",
+  "PG_LS_ARCHIVE_STATUSDIR",
+  "PG_LS_TMPDIR",
+  "PG_STAT_FILE",
+  "PG_TERMINATE_BACKEND",
+  "PG_CANCEL_BACKEND",
+  "PG_RELOAD_CONF",
+  "PG_ROTATE_LOGFILE",
+  "PG_ADVISORY_LOCK",
+  "PG_ADVISORY_LOCK_SHARED",
+  "PG_TRY_ADVISORY_LOCK",
+  "PG_TRY_ADVISORY_LOCK_SHARED",
+  "DBLINK",
+  "DBLINK_EXEC",
+  "DBLINK_CONNECT",
+  "DBLINK_CONNECT_U",
+  "DBLINK_SEND_QUERY",
+  "DBLINK_OPEN",
+]);
+
 const READ_ONLY_ESCAPE_KEYWORDS = new Set([
   "TRANSACTION_READ_ONLY",
   "TX_READ_ONLY",
@@ -221,111 +267,38 @@ const READ_ONLY_ESCAPE_KEYWORDS = new Set([
   "GLOBAL",
   "PERSIST",
   "PERSIST_ONLY",
+  // Lexer-state mutators
+  "SQL_MODE",
+  "NAMES",
+  "CHARACTER_SET_CLIENT",
+  "CHARACTER",
+  "CHARSET",
+  "STANDARD_CONFORMING_STRINGS",
+  "BACKSLASH_QUOTE",
+  // Non-transactional admin commands
+  "FLUSH",
+  "LOCK",
+  "UNLOCK",
+  "RESTART",
+  "RESET",
+  "PURGE",
+  "INSTALL",
+  "UNINSTALL",
+  "BINLOG",
+  "CLONE",
+  "STOP",
+  // Dangerous server-side functions
+  ...DANGEROUS_READ_ONLY_FUNCTIONS,
 ]);
-
-function hasQuotedEscapeIdentifier(sql: string, dialect: DbDialect): boolean {
-  const len = sql.length;
-  let i = 0;
-  while (i < len) {
-    const ch = sql[i];
-    // Skip line comments (-- and MySQL #)
-    if (ch === "-" && sql[i + 1] === "-") {
-      if (dialect !== "mysql" || i + 2 >= len || /[\s\0]/.test(sql[i + 2])) {
-        i += 2;
-        while (i < len && sql[i] !== "\n") i++;
-        continue;
-      }
-    }
-    if (dialect === "mysql" && ch === "#") {
-      i++;
-      while (i < len && sql[i] !== "\n") i++;
-      continue;
-    }
-    // Skip block comments (nested on Postgres)
-    if (ch === "/" && sql[i + 1] === "*") {
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (dialect === "postgres" && sql[i] === "/" && sql[i + 1] === "*") {
-          depth++;
-          i += 2;
-        } else if (sql[i] === "*" && sql[i + 1] === "/") {
-          depth--;
-          i += 2;
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
-    // Skip Postgres dollar-quoted strings
-    if (dialect === "postgres" && ch === "$") {
-      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sql.slice(i));
-      if (m) {
-        const tag = m[0];
-        const end = sql.indexOf(tag, i + tag.length);
-        i = end === -1 ? len : end + tag.length;
-        continue;
-      }
-    }
-    // Skip single-quoted string literals
-    if (ch === "'") {
-      const allowBackslash = dialect === "mysql";
-      i++;
-      while (i < len) {
-        if (allowBackslash && sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
-    // Inspect quoted identifiers: "..." (PG/MySQL) and `...` (MySQL)
-    if (ch === '"' || (dialect === "mysql" && ch === "`")) {
-      const quote = ch;
-      i++;
-      let ident = "";
-      while (i < len) {
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            ident += quote;
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          ident += sql[i];
-          i++;
-        }
-      }
-      if (READ_ONLY_ESCAPE_KEYWORDS.has(ident.trim().toUpperCase())) {
-        return true;
-      }
-      continue;
-    }
-    i++;
-  }
-  return false;
-}
 
 /**
  * Lightweight token scan for multi-statement Read-Only mode (Option #2).
  *
  * The database server itself enforces read-only blocking for all persistent
  * DML/DDL (`SET SESSION transaction_read_only = 1` / `default_transaction_read_only=on`).
- * This guard rejects explicit attempts to turn off that protection, run dynamic
- * SQL / non-transactional side-effect statements, or execute MySQL executable
+ * This guard rejects explicit attempts to turn off that protection, mutate
+ * lexer state, run dynamic SQL / non-transactional admin or side-effect
+ * statements, use Unicode-escaped identifiers, or execute MySQL executable
  * comments, without parsing individual statements.
  */
 export function containsReadOnlyEscape(
@@ -334,26 +307,42 @@ export function containsReadOnlyEscape(
 ): boolean {
   let tokens: SqlToken[];
   let hasExecutableComment: boolean;
+  let hasUnicodeEscapeIdent: boolean;
   try {
-    ({ tokens, hasExecutableComment } = tokenizeSql(sql, dialect));
+    ({ tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+      sql,
+      dialect
+    ));
   } catch {
     return true;
   }
   if (dialect === "mysql" && hasExecutableComment) {
     return true;
   }
-  if (hasQuotedEscapeIdentifier(sql, dialect)) {
+  if (hasUnicodeEscapeIdent) {
     return true;
   }
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (tok.kind !== "word") continue;
+    if (tok.kind !== "word" && tok.kind !== "quoted_ident") continue;
     if (READ_ONLY_ESCAPE_KEYWORDS.has(tok.value)) {
       return true;
     }
     if (tok.value === "READ") {
       const next = tokens[i + 1];
-      if (next?.kind === "word" && next.value === "WRITE") {
+      if (
+        (next?.kind === "word" || next?.kind === "quoted_ident") &&
+        next.value === "WRITE"
+      ) {
+        return true;
+      }
+    }
+    if (tok.value === "ALTER") {
+      const next = tokens[i + 1];
+      if (
+        (next?.kind === "word" || next?.kind === "quoted_ident") &&
+        next.value === "SYSTEM"
+      ) {
         return true;
       }
     }
@@ -378,12 +367,19 @@ export function isReadOnlySql(
 
   let tokens: SqlToken[];
   let hasExecutableComment: boolean;
+  let hasUnicodeEscapeIdent: boolean;
   try {
-    ({ tokens, hasExecutableComment } = tokenizeSql(sql, dialect));
+    ({ tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+      sql,
+      dialect
+    ));
   } catch {
     return false;
   }
   if (dialect === "mysql" && hasExecutableComment) {
+    return false;
+  }
+  if (hasUnicodeEscapeIdent) {
     return false;
   }
 
@@ -402,17 +398,21 @@ export function isReadOnlySql(
 
   for (let t = 0; t < effective.length; t++) {
     const tok = effective[t];
+    if (tok.kind !== "word" && tok.kind !== "quoted_ident") continue;
+    const next = effective[t + 1];
+    const isFunctionCall = next?.kind === "paren" && next.value === "(";
+    if (isFunctionCall && DANGEROUS_READ_ONLY_FUNCTIONS.has(tok.value)) {
+      return false;
+    }
     if (tok.kind !== "word") continue;
     const prev = t > 0 ? effective[t - 1] : undefined;
     const prevBeforeDot = t > 1 ? effective[t - 2] : undefined;
-    const next = effective[t + 1];
-    const isFunctionCall = next?.kind === "paren" && next.value === "(";
     if (
       tok.value !== "SET_CONFIG" &&
       !isFunctionCall &&
       prev &&
       prev.kind === "dot" &&
-      prevBeforeDot?.kind === "word"
+      (prevBeforeDot?.kind === "word" || prevBeforeDot?.kind === "quoted_ident")
     ) {
       continue;
     }

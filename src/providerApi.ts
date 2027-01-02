@@ -168,11 +168,12 @@ export function createDripGrepDbApi(deps: ProviderApiDeps): DripGrepDbApi {
       });
     },
 
-    async getSchema(uri: string) {
+    async getSchema(uri: string, getOpts?: { forceRefresh?: boolean }) {
       const params = await resolveParamsForUri(uri);
       return engineFor(params.dialect, mysqlEngine, postgresEngine).getSchema(
         params,
-        getEngineOptions()
+        getEngineOptions(),
+        Boolean(getOpts?.forceRefresh)
       );
     },
 
@@ -204,6 +205,16 @@ export function createDripGrepDbApi(deps: ProviderApiDeps): DripGrepDbApi {
         mysqlEngine,
         postgresEngine
       ).describeTable(params, table, opts.queryTimeoutMs, opts);
+    },
+
+    async getTableDdl(uri, table) {
+      const params = await resolveParamsForUri(uri);
+      const opts = getEngineOptions();
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).getTableDdl(params, table, opts.queryTimeoutMs, opts);
     },
 
     async countTableRows(uri, table) {

@@ -326,7 +326,14 @@ describe("providerApi", () => {
     await api.getSchema("dripdb://mysql/mysql-1/analytics");
     expect(mysqlEngine.getSchema).toHaveBeenCalledWith(
       expect.objectContaining({ id: "mysql-1", database: "analytics" }),
-      expect.any(Object)
+      expect.any(Object),
+      false
+    );
+    await api.getSchema("dripdb://mysql/mysql-1/analytics", { forceRefresh: true });
+    expect(mysqlEngine.getSchema).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "mysql-1", database: "analytics" }),
+      expect.any(Object),
+      true
     );
 
     await api.getTableData("dripdb://mysql/mysql-1/analytics", "events", 2, 50, "id", "DESC", "id > 10");

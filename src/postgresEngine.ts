@@ -682,6 +682,8 @@ export class PostgresEngine {
 
     const tablesSql = `SELECT n.nspname AS schema_name,
                 c.relname AS table_name,
+                c.relkind::text AS relkind,
+                pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment,
                 GREATEST(c.reltuples::bigint, 0)::text AS est_rows
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -720,7 +722,15 @@ export class PostgresEngine {
            AND a.attnum > 0
            AND NOT a.attisdropped`;
 
-    let tableRes: { rows: { schema_name: string; table_name: string; est_rows: string }[] };
+    let tableRes: {
+      rows: {
+        schema_name: string;
+        table_name: string;
+        relkind?: string;
+        table_comment?: string | null;
+        est_rows: string;
+      }[];
+    };
     let colRes: {
       rows: {
         schema_name: string;
@@ -748,6 +758,8 @@ export class PostgresEngine {
             const tRes = await client.query<{
               schema_name: string;
               table_name: string;
+              relkind?: string;
+              table_comment?: string | null;
               est_rows: string;
             }>(tablesSql);
             const cRes = await client.query<{
@@ -822,10 +834,23 @@ export class PostgresEngine {
         r.schema_name === "public"
           ? r.table_name
           : `${r.schema_name}.${r.table_name}`;
+      const relkind = String(r.relkind ?? "").trim().toLowerCase();
+      const tableType: "table" | "view" | "materialized_view" =
+        relkind === "v"
+          ? "view"
+          : relkind === "m"
+            ? "materialized_view"
+            : "table";
+      const comment =
+        typeof r.table_comment === "string" && r.table_comment.trim()
+          ? r.table_comment.trim()
+          : undefined;
       tableMap.set(`${r.schema_name}\0${r.table_name}`, {
         name: displayName,
         rawName: r.table_name,
         schema: r.schema_name,
+        tableType,
+        ...(comment ? { comment } : {}),
         estimatedRows: Number(r.est_rows ?? 0),
         columns: [],
       });
@@ -1149,13 +1174,16 @@ export class PostgresEngine {
 
   public async getSchema(
     params: DbConnectionParams,
-    opts?: EngineTimeoutOptions
+    opts?: EngineTimeoutOptions,
+    forceRefresh = false
   ): Promise<RemoteSchemaInfo> {
     try {
-      const catalog = await this.loadCatalog(params, false, opts);
+      const catalog = await this.loadCatalog(params, forceRefresh, opts);
       return {
         tables: catalog.tables.map((t) => ({
           name: t.name,
+          ...(t.tableType ? { tableType: t.tableType } : {}),
+          ...(t.comment ? { comment: t.comment } : {}),
           rowCount: t.exactRowCount ?? t.estimatedRows,
           rowCountEstimated: t.exactRowCount === undefined,
           columns: t.columns.map((c) => ({
@@ -1496,6 +1524,226 @@ export class PostgresEngine {
             totalRows: res.rows.length,
             timeMs,
           };
+        },
+        safeTimeout
+      );
+    } catch (err: unknown) {
+      tainted = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    } finally {
+      await runWithBoundedRollback(
+        () => client.query("ROLLBACK"),
+        (err) => release(err instanceof Error ? err : true),
+        () => release(false),
+        tainted
+      );
+    }
+  }
+
+  public async getTableDdl(
+    params: DbConnectionParams,
+    table: string,
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    opts?: EngineTimeoutOptions
+  ): Promise<{
+    ddl: string;
+    objectType: "table" | "view" | "materialized_view";
+  }> {
+    let catalog = await this.loadCatalog(params, false, opts);
+    let tableInfo = catalog.tables.find((t) => t.name === table);
+    if (!tableInfo) {
+      catalog = await this.loadCatalog(params, true, opts);
+      tableInfo = catalog.tables.find((t) => t.name === table);
+    }
+    if (!tableInfo) {
+      throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+    }
+    const schema = tableInfo.schema ?? "public";
+    const rawName = tableInfo.rawName ?? tableInfo.name;
+    const qTable = quotePostgresTable(schema, rawName);
+    const objectType: "table" | "view" | "materialized_view" =
+      tableInfo.tableType ?? "table";
+
+    const safeTimeout = clampFiniteInt(
+      timeoutMs,
+      DEFAULT_QUERY_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
+
+    const ensureSemi = (sql: string): string => {
+      const trimmed = sql.trim();
+      return trimmed.endsWith(";") ? trimmed : `${trimmed};`;
+    };
+
+    try {
+      return await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query("BEGIN TRANSACTION READ ONLY");
+          await client.query(`SET LOCAL statement_timeout = ${safeTimeout}`);
+
+          if (objectType === "view" || objectType === "materialized_view") {
+            const vRes = await client.query<{ viewdef: string | null }>(
+              `SELECT pg_catalog.pg_get_viewdef(c.oid, true) AS viewdef
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = $1 AND c.relname = $2`,
+              [schema, rawName]
+            );
+            const rawDef = vRes.rows[0]?.viewdef?.trim();
+            if (!rawDef) {
+              throw new Error(`No view definition returned for '${table}'.`);
+            }
+            const keyword =
+              objectType === "materialized_view" ? "MATERIALIZED VIEW" : "VIEW";
+            const parts: string[] = [
+              `CREATE ${keyword} ${qTable} AS\n${rawDef.replace(/;+$/, "")};`,
+            ];
+            if (objectType === "materialized_view") {
+              const idxRes = await client.query<{ indexdef: string }>(
+                `SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_class idx ON idx.oid = i.indexrelid
+                 WHERE n.nspname = $1 AND c.relname = $2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pg_constraint con WHERE con.conindid = i.indexrelid
+                   )
+                 ORDER BY idx.relname`,
+                [schema, rawName]
+              );
+              if (idxRes.rows.length > 0) {
+                parts.push(
+                  idxRes.rows.map((r) => ensureSemi(r.indexdef)).join("\n")
+                );
+              }
+            }
+            if (tableInfo.comment) {
+              parts.push(
+                `COMMENT ON ${keyword} ${qTable} IS '${tableInfo.comment.replace(/'/g, "''")}';`
+              );
+            }
+            return { ddl: parts.join("\n\n"), objectType };
+          }
+
+          const colRes = await client.query<{
+            column_name: string;
+            data_type: string;
+            not_null: boolean;
+            default_expr: string | null;
+            attidentity: string | null;
+            attgenerated: string | null;
+          }>(
+            `SELECT a.attname AS column_name,
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                    a.attnotnull AS not_null,
+                    pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
+                    a.attidentity::text AS attidentity,
+                    a.attgenerated::text AS attgenerated
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+             WHERE n.nspname = $1
+               AND c.relname = $2
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY a.attnum`,
+            [schema, rawName]
+          );
+
+          const conRes = await client.query<{
+            conname: string;
+            contype: string;
+            condef: string;
+          }>(
+            `SELECT con.conname,
+                    con.contype::text AS contype,
+                    pg_catalog.pg_get_constraintdef(con.oid, true) AS condef
+             FROM pg_constraint con
+             JOIN pg_class c ON c.oid = con.conrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = $2
+             ORDER BY CASE con.contype::text
+                        WHEN 'p' THEN 0
+                        WHEN 'u' THEN 1
+                        WHEN 'c' THEN 2
+                        WHEN 'f' THEN 3
+                        ELSE 4
+                      END,
+                      con.conname`,
+            [schema, rawName]
+          );
+
+          const idxRes = await client.query<{ indexdef: string }>(
+            `SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_class idx ON idx.oid = i.indexrelid
+             WHERE n.nspname = $1 AND c.relname = $2
+               AND NOT EXISTS (
+                 SELECT 1 FROM pg_constraint con WHERE con.conindid = i.indexrelid
+               )
+             ORDER BY idx.relname`,
+            [schema, rawName]
+          );
+
+          const lines: string[] = [];
+          for (const col of colRes.rows) {
+            const parts: string[] = [
+              quotePostgresIdent(col.column_name),
+              col.data_type,
+            ];
+            if (col.attidentity === "a") {
+              parts.push("GENERATED ALWAYS AS IDENTITY");
+            } else if (col.attidentity === "d") {
+              parts.push("GENERATED BY DEFAULT AS IDENTITY");
+            } else if (col.attgenerated === "s" && col.default_expr) {
+              parts.push(`GENERATED ALWAYS AS (${col.default_expr}) STORED`);
+            } else if (col.default_expr) {
+              parts.push(`DEFAULT ${col.default_expr}`);
+            }
+            if (col.not_null) {
+              parts.push("NOT NULL");
+            }
+            lines.push(`  ${parts.join(" ")}`);
+          }
+          for (const con of conRes.rows) {
+            lines.push(
+              `  CONSTRAINT ${quotePostgresIdent(con.conname)} ${con.condef}`
+            );
+          }
+
+          const statements: string[] = [
+            `CREATE TABLE ${qTable} (\n${lines.join(",\n")}\n);`,
+          ];
+          if (idxRes.rows.length > 0) {
+            statements.push(
+              idxRes.rows.map((r) => ensureSemi(r.indexdef)).join("\n")
+            );
+          }
+          if (tableInfo.comment) {
+            statements.push(
+              `COMMENT ON TABLE ${qTable} IS '${tableInfo.comment.replace(/'/g, "''")}';`
+            );
+          }
+          return { ddl: statements.join("\n\n"), objectType };
         },
         safeTimeout
       );

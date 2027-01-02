@@ -40,6 +40,8 @@ export interface CatalogTable {
   name: string;
   rawName?: string;
   schema?: string;
+  tableType?: "table" | "view" | "materialized_view";
+  comment?: string;
   estimatedRows: number;
   exactRowCount?: number;
   columns: CatalogColumn[];
@@ -166,6 +168,8 @@ export interface RemoteSchemaColumn {
 
 export interface RemoteSchemaTable {
   name: string;
+  tableType?: "table" | "view" | "materialized_view";
+  comment?: string;
   rowCount: number;
   rowCountEstimated?: boolean;
   columns: RemoteSchemaColumn[];
@@ -240,7 +244,10 @@ export interface DataConnectionProviderApiV1 {
     requestId: string,
     recipientExtensionId?: string
   ): Promise<boolean>;
-  getSchema(uri: string): Promise<RemoteSchemaInfo>;
+  getSchema(
+    uri: string,
+    opts?: { forceRefresh?: boolean }
+  ): Promise<RemoteSchemaInfo>;
   getTableData(
     uri: string,
     table: string,
@@ -251,6 +258,13 @@ export interface DataConnectionProviderApiV1 {
     where?: RemoteWhereFilter
   ): Promise<RemoteQueryResult>;
   describeTable(uri: string, table: string): Promise<RemoteQueryResult>;
+  getTableDdl?(
+    uri: string,
+    table: string
+  ): Promise<{
+    ddl: string;
+    objectType?: "table" | "view" | "materialized_view";
+  }>;
   countTableRows(uri: string, table: string): Promise<number>;
   runReadOnlyQuery(uri: string, sql: string): Promise<RemoteQueryResult>;
   executeUserSql?(

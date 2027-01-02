@@ -196,8 +196,12 @@ describe("connectionsTree", () => {
         database: "billing",
         isDefault: false,
         inSearch: false,
+        fromOtherDatabases: true,
       });
-      expect(provider.getTreeItem(otherDbs[0]).contextValue).toBe("database");
+      const otherDbItem = provider.getTreeItem(otherDbs[0]);
+      expect(otherDbItem.contextValue).toBe("database");
+      expect(otherDbItem.id).toBe("otherDb:c1:billing");
+      expect(provider.getTreeItem(dbNodes[0]).id).toBe("db:c1:chinook");
 
       // Tables and columns carry scoped IDs per database.
       const tableNodes = await provider.getChildren(dbNodes[0]);
@@ -234,6 +238,80 @@ describe("connectionsTree", () => {
       expect(provider.getConnectionUri(baseConn, "analytics")).toBe(
         "dripdb://mysql/c1/analytics"
       );
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  it("encodes IDs and scrubs plaintext and URL-encoded passwords in error nodes", async () => {
+    const specialConn: ConnectionMetadata = {
+      ...baseConn,
+      id: "conn/1:a",
+      database: "my db/1",
+    };
+    const secret = "s3cr3t! pass";
+    const encoded = encodeURIComponent(secret);
+    const store = {
+      onDidChange: () => ({ dispose() {} }),
+      ready: async () => [specialConn],
+      list: () => [specialConn],
+      getWithSecret: async () => ({
+        ...specialConn,
+        password: secret,
+        readOnly: true as const,
+      }),
+    };
+    const mysqlEngine = {
+      listDatabases: async () => {
+        throw new Error(`access denied for ${secret} and ${encoded}`);
+      },
+      loadCatalog: async () => {
+        throw new Error(`catalog boom ${secret}`);
+      },
+    };
+    const postgresEngine = {
+      listDatabases: async () => [],
+      loadCatalog: async () => ({ database: "", loadedAt: 0, tables: [] }),
+    };
+
+    const provider = new ConnectionsTreeProvider(
+      store as any,
+      mysqlEngine as any,
+      postgresEngine as any
+    );
+
+    try {
+      const dbNode = {
+        kind: "database" as const,
+        conn: specialConn,
+        database: "my db/1",
+        isDefault: true,
+        inSearch: true,
+      };
+      expect(provider.getTreeItem(dbNode).id).toBe(
+        `db:${encodeURIComponent("conn/1:a")}:${encodeURIComponent("my db/1")}`
+      );
+
+      const otherErr = await provider.getChildren({
+        kind: "otherDatabases",
+        conn: specialConn,
+      });
+      expect(otherErr).toEqual([
+        {
+          kind: "error",
+          conn: specialConn,
+          message: "access denied for [REDACTED] and [REDACTED]",
+        },
+      ]);
+
+      const dbErr = await provider.getChildren(dbNode);
+      expect(dbErr).toEqual([
+        {
+          kind: "error",
+          conn: specialConn,
+          message: "catalog boom [REDACTED]",
+        },
+      ]);
     } finally {
       provider.dispose();
     }

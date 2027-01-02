@@ -58,6 +58,7 @@
 ## Features
 
 - **Shared connection store** — Add and manage MySQL, MariaDB, and PostgreSQL connections once via the **DripDB Connections** view or by pasting a connection URI.
+- **Multi-schema browsing** — Browse sibling schemas or databases under one connection, switch the default database, and opt extra schemas into DripGrep search.
 - **Secure credentials & TLS** — Passwords stay in VS Code `SecretStorage`; connections default to strict TLS verification with built-in Trust-On-First-Use (TOFU) certificate pinning.
 - **Live schema & value search in DripGrep** — Search cached database schemas with zero table scans, or press `Enter` in `Col : Value` mode for read-only parameterized lookups.
 - **Direct browsing & SQL joins in DripView** — Open live databases in DripView tabs or attach them alongside Parquet, CSV, DuckDB, or SQLite files for cross-source SQL joins.

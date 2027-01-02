@@ -250,3 +250,27 @@ test("ConnectionStore.save stores password before broadcasting shared metadata c
   storeA.dispose();
   storeB.dispose();
 });
+
+test("ConnectionStore sanitizes extraSearchDatabases (dedupe, exclude default, trim)", async () => {
+  const store = new ConnectionStore({
+    globalState: createMemento(),
+    secrets: createSharedSecrets(),
+  });
+  await store.ready();
+  await store.save({
+    ...sampleConn("conn-extra", "Multi DB"),
+    database: "chinook",
+    extraSearchDatabases: [" analytics ", "chinook", "", "billing", "analytics"],
+  });
+  assert.deepEqual(store.get("conn-extra")?.extraSearchDatabases, [
+    "analytics",
+    "billing",
+  ]);
+  await store.save({
+    ...sampleConn("conn-extra", "Multi DB"),
+    database: "chinook",
+    extraSearchDatabases: ["chinook", "  "],
+  });
+  assert.equal("extraSearchDatabases" in (store.get("conn-extra") ?? {}), false);
+  store.dispose();
+});

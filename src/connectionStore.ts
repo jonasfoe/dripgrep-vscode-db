@@ -73,6 +73,20 @@ function sanitizeConnectionMetadata(
   if (meta.allowWrite === true) {
     clean.allowWrite = true;
   }
+  if (Array.isArray(meta.extraSearchDatabases)) {
+    const seen = new Set<string>();
+    const extras: string[] = [];
+    for (const raw of meta.extraSearchDatabases) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === meta.database || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      extras.push(trimmed);
+    }
+    if (extras.length > 0) {
+      clean.extraSearchDatabases = extras;
+    }
+  }
   return clean;
 }
 

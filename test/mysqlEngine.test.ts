@@ -6,15 +6,47 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 import { DEFAULT_TRUSTED_CREDENTIAL_EXTENSIONS, deliverCredentialsToRecipient, isTrustedCredentialRecipient } from "../src/credentialHandoff";
-import { buildWherePredicate, classifyMysqlType, columnAllowed, findUtf8Spans, formatDripDbUri, globToRegExp, isBroadWildcardGlob, matchesWhereCaseSensitive, parseDripDbUri, quoteMysqlIdent } from "../src/glob";
+import {
+  buildWherePredicate,
+  classifyMysqlType,
+  columnAllowed,
+  findUtf8Spans,
+  formatDripDbUri,
+  formatSearchSourceId,
+  globToRegExp,
+  isBroadWildcardGlob,
+  matchesWhereCaseSensitive,
+  parseDripDbUri,
+  parseSearchSourceId,
+  quoteMysqlIdent,
+} from "../src/glob";
 import { buildTimedSelectSql, isMariaDbVersion, isReadOnlySql, MysqlEngine } from "../src/mysqlEngine";
 test("DripDB URI formatting and parsing roundtrip", () => {
   const uri = formatDripDbUri("mysql", "conn-123");
   assert.equal(uri, "dripdb://mysql/conn-123");
   assert.deepEqual(parseDripDbUri(uri), { dialect: "mysql", id: "conn-123" });
+  const dbUri = formatDripDbUri("mysql", "conn-123", "analytics");
+  assert.equal(dbUri, "dripdb://mysql/conn-123/analytics");
+  assert.deepEqual(parseDripDbUri(dbUri), {
+    dialect: "mysql",
+    id: "conn-123",
+    database: "analytics",
+  });
+  assert.equal(parseDripDbUri("dripdb://mysql/conn-123/.."), null);
+  assert.equal(parseDripDbUri("dripdb://mysql/conn-123/a%2Fb"), null);
   assert.equal(parseDripDbUri("file:///tmp/data.parquet"), null);
   assert.equal(parseDripDbUri("dripdb://unknown/1"), null);
   assert.equal(parseDripDbUri("dripdb://mysql/%E0%A4%A"), null);
+
+  const known = new Set(["conn-123"]);
+  assert.deepEqual(parseSearchSourceId("conn-123", known), { connId: "conn-123" });
+  const extraId = formatSearchSourceId("conn-123", "sales db");
+  assert.deepEqual(parseSearchSourceId(extraId, known), {
+    connId: "conn-123",
+    database: "sales db",
+  });
+  assert.equal(parseSearchSourceId("unknown::sales", known), null);
+  assert.equal(parseSearchSourceId("conn-123::", known), null);
 });
 
 test("globToRegExp and isBroadWildcardGlob enforce safe column patterns", () => {
@@ -266,7 +298,7 @@ test("MysqlEngine skips automatic COUNT(*) on large tables, probes hasMore via L
     readOnly: true,
   };
 
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "prod",
     loadedAt: Date.now(),
     tables: [
@@ -397,7 +429,7 @@ test("MariaDB version sniffing and SET STATEMENT max_statement_time timeout pari
     readOnly: true,
   };
   engine.serverFlavors.set(params.id, true);
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "chinook",
     loadedAt: Date.now(),
     tables: [
@@ -459,7 +491,7 @@ test("MysqlEngine emits tables first under schema browse, respects maxMatchesPer
     readOnly: true,
   };
 
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "prod",
     loadedAt: Date.now(),
     tables: [
@@ -586,7 +618,7 @@ test("MysqlEngine pushes case-sensitive filtering into SQL for exact pagination 
     defaultEnabled: true,
     readOnly: true,
   };
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "app",
     loadedAt: Date.now(),
     tables: [

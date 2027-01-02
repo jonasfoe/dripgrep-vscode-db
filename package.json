@@ -67,7 +67,10 @@
     "onCommand:dripgrepDb.openInDripView",
     "onCommand:dripgrepDb.testConnection",
     "onCommand:dripgrepDb.deleteConnection",
-    "onCommand:dripgrepDb.refreshSchema"
+    "onCommand:dripgrepDb.refreshSchema",
+    "onCommand:dripgrepDb.setDefaultDatabase",
+    "onCommand:dripgrepDb.includeInSearch",
+    "onCommand:dripgrepDb.removeFromSearch"
   ],
   "contributes": {
     "views": {
@@ -113,6 +116,18 @@
         "command": "dripgrepDb.refreshSchema",
         "title": "DripDB: Refresh Schema",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "dripgrepDb.setDefaultDatabase",
+        "title": "DripDB: Set as Default Database"
+      },
+      {
+        "command": "dripgrepDb.includeInSearch",
+        "title": "DripDB: Include in DripGrep Search"
+      },
+      {
+        "command": "dripgrepDb.removeFromSearch",
+        "title": "DripDB: Remove from DripGrep Search"
       }
     ],
     "menus": {
@@ -131,8 +146,23 @@
       "view/item/context": [
         {
           "command": "dripgrepDb.openInDripView",
-          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == table)",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == databaseDefault || viewItem == databaseSearchable || viewItem == database || viewItem == table)",
           "group": "inline"
+        },
+        {
+          "command": "dripgrepDb.setDefaultDatabase",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == database || viewItem == databaseSearchable)",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.includeInSearch",
+          "when": "view == dripgrepDb.connectionsView && viewItem == database",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.removeFromSearch",
+          "when": "view == dripgrepDb.connectionsView && viewItem == databaseSearchable",
+          "group": "1_actions"
         },
         {
           "command": "dripgrepDb.testConnection",
@@ -151,7 +181,7 @@
         },
         {
           "command": "dripgrepDb.refreshSchema",
-          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == databaseDefault || viewItem == databaseSearchable || viewItem == database || viewItem == otherDatabases)",
           "group": "1_actions"
         },
         {

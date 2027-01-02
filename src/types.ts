@@ -15,6 +15,7 @@ export interface ConnectionMetadata {
   sslCertSummary?: string;
   defaultEnabled: boolean;
   allowWrite?: boolean;
+  extraSearchDatabases?: string[];
 }
 
 export interface DbConnectionParams extends ConnectionMetadata {
@@ -131,6 +132,7 @@ export interface DataSearchSourceConnection {
   format: DbDialect;
   defaultEnabled: boolean;
   allowWrite?: boolean;
+  extraSearchDatabases?: string[];
 }
 
 export interface DataSearchSourceQuery {
@@ -258,6 +260,7 @@ export interface DataConnectionProviderApiV1 {
     opts: ExecuteUserSqlOptions,
     token?: CancellationTokenLike
   ): Promise<ExecuteUserSqlResult>;
+  listDatabases?(uri: string): Promise<string[]>;
 }
 
 export type DripGrepDbApi = DataSearchSourceApiV1 & DataConnectionProviderApiV1;

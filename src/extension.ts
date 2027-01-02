@@ -12,7 +12,12 @@ import {
   deliverCredentialsToRecipient,
 } from "./credentialHandoff";
 import { openInDripView } from "./dripViewDeepLink";
-import { formatDripDbUri, parseDripDbUri } from "./glob";
+import {
+  formatDripDbUri,
+  formatSearchSourceId,
+  parseDripDbUri,
+  parseSearchSourceId,
+} from "./glob";
 import {
   DEFAULT_CATALOG_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
@@ -294,10 +299,14 @@ async function promptAddConnection(
   if (!database) {
     const dbInput = await vscode.window.showInputBox({
       title: `Add ${label} Connection (4/7): Database`,
-      prompt: "Target database name",
+      prompt:
+        dialect === "mysql"
+          ? "Default schema / database (optional — leave blank to browse all schemas)"
+          : "Target database name",
       placeHolder: "e.g. chinook",
       ignoreFocusOut: true,
-      validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
+      validateInput: (v) =>
+        dialect === "mysql" || v.trim() ? undefined : "Database name is required",
     });
     if (dbInput === undefined) return undefined;
     database = dbInput.trim();
@@ -359,10 +368,13 @@ async function promptAddConnection(
   );
   if (!writeAccessPick) return undefined;
 
-  const defaultName = `${database} (${host})`;
+  const defaultName = database
+    ? `${database} (${host})`
+    : `${host}:${port}`;
+  const dbSuffix = database ? `/${database}` : "";
   const summaryPrompt =
     dialectPick.mode === "uri"
-      ? `Friendly label shown in DripGrep & DripDB Explorer (${label} · ${user}@${host}:${port}/${database} · TLS: ${tlsChoice.ssl})`
+      ? `Friendly label shown in DripGrep & DripDB Explorer (${label} · ${user}@${host}:${port}${dbSuffix} · TLS: ${tlsChoice.ssl})`
       : "Friendly label shown in DripGrep & DripDB Explorer";
   const name = await vscode.window.showInputBox({
     title: "Connection Display Name",
@@ -576,10 +588,16 @@ async function promptEditConnectionDetails(
 
   const dbInput = await vscode.window.showInputBox({
     title: `Edit ${label} Connection: Database`,
-    prompt: "Target database name",
+    prompt:
+      conn.dialect === "mysql"
+        ? "Default schema / database (optional — leave blank to browse all schemas)"
+        : "Target database name",
     value: conn.database,
     ignoreFocusOut: true,
-    validateInput: (v) => (v.trim() ? undefined : "Database name is required"),
+    validateInput: (v) =>
+      conn.dialect === "mysql" || v.trim()
+        ? undefined
+        : "Database name is required",
   });
   if (dbInput === undefined) return;
   const database = dbInput.trim();
@@ -738,6 +756,71 @@ async function promptRotatePassword(
   }
 }
 
+async function promptConfigureExtraSearchDatabases(
+  conn: ConnectionMetadata,
+  store: ConnectionStore,
+  mysqlEngine: MysqlEngine,
+  postgresEngine: PostgresEngine
+): Promise<void> {
+  const params = await store.getWithSecret(conn.id);
+  if (!params) return;
+  const eng = engineFor(params.dialect, mysqlEngine, postgresEngine);
+  const noun = params.dialect === "mysql" ? "schemas" : "databases";
+  let available: string[];
+  try {
+    available = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Loading ${noun} from ${conn.name}...`,
+      },
+      () => eng.listDatabases(params, getEngineOptions())
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    void vscode.window.showErrorMessage(
+      `Failed to list ${noun} for "${conn.name}": ${msg}`
+    );
+    return;
+  }
+
+  const currentExtras = new Set(conn.extraSearchDatabases ?? []);
+  const candidates = new Set<string>(available);
+  for (const extra of currentExtras) {
+    candidates.add(extra);
+  }
+  if (conn.database) {
+    candidates.delete(conn.database);
+  }
+  const sorted = [...candidates].sort((a, b) => a.localeCompare(b));
+  if (sorted.length === 0) {
+    void vscode.window.showInformationMessage(
+      `No additional ${noun} found on "${conn.name}".`
+    );
+    return;
+  }
+
+  const picks = await vscode.window.showQuickPick(
+    sorted.map((db) => ({
+      label: db,
+      picked: currentExtras.has(db),
+      description: currentExtras.has(db) ? "currently included" : undefined,
+    })),
+    {
+      title: `Additional Search ${params.dialect === "mysql" ? "Schemas" : "Databases"}: ${conn.name}`,
+      placeHolder: `Select extra ${noun} to include in DripGrep Search and pin in Explorer`,
+      canPickMany: true,
+    }
+  );
+  if (!picks) return;
+
+  const selected = picks.map((p) => p.label);
+  const { extraSearchDatabases: _prev, ...rest } = conn;
+  await store.save({
+    ...rest,
+    ...(selected.length > 0 ? { extraSearchDatabases: selected } : {}),
+  });
+}
+
 async function promptManageSingleConnection(
   initialConn: ConnectionMetadata,
   store: ConnectionStore,
@@ -745,10 +828,12 @@ async function promptManageSingleConnection(
   postgresEngine: PostgresEngine
 ): Promise<void> {
   const conn = store.get(initialConn.id) ?? initialConn;
-  const endpoint = `${conn.user}@${conn.host}:${conn.port}/${conn.database}`;
+  const dbSuffix = conn.database ? `/${conn.database}` : "";
+  const endpoint = `${conn.user}@${conn.host}:${conn.port}${dbSuffix}`;
 
   type MenuAction =
     | "editDetails"
+    | "extraSearchDatabases"
     | "writeAccess"
     | "tls"
     | "password"
@@ -757,12 +842,23 @@ async function promptManageSingleConnection(
     | "refresh"
     | "delete";
 
+  const extraDesc = conn.extraSearchDatabases?.length
+    ? conn.extraSearchDatabases.join(", ")
+    : conn.database
+      ? "Default database only"
+      : "None selected";
+
   const items: Array<vscode.QuickPickItem & { id?: MenuAction }> = [
     { label: "Settings", kind: vscode.QuickPickItemKind.Separator },
     {
       label: "$(edit) Edit Connection Details…",
       description: `${endpoint} · Default search: ${conn.defaultEnabled ? "On" : "Off"}`,
       id: "editDetails",
+    },
+    {
+      label: "$(search) Additional Search Schemas / Databases…",
+      description: extraDesc,
+      id: "extraSearchDatabases",
     },
     {
       label: `$(${conn.allowWrite ? "warning" : "lock"}) Write Access for .sql Runner`,
@@ -797,6 +893,14 @@ async function promptManageSingleConnection(
   switch (actionPick.id) {
     case "editDetails":
       await promptEditConnectionDetails(conn, store, mysqlEngine, postgresEngine);
+      break;
+    case "extraSearchDatabases":
+      await promptConfigureExtraSearchDatabases(
+        conn,
+        store,
+        mysqlEngine,
+        postgresEngine
+      );
       break;
     case "writeAccess":
       await promptToggleWriteAccess(conn, store);
@@ -942,8 +1046,15 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     "dripgrepDb.openInDripView",
     async (node?: DbTreeNode) => {
       if (node && node.kind === "error") return;
+      if (node && node.kind === "otherDatabases") return;
       if (node) {
-        const uriStr = formatDripDbUri(node.conn.dialect, node.conn.id);
+        const db =
+          node.kind === "database" ||
+          node.kind === "table" ||
+          node.kind === "column"
+            ? node.database
+            : undefined;
+        const uriStr = treeProvider.getConnectionUri(node.conn, db);
         const table = node.kind === "table" ? node.table.name : undefined;
         await openUriInDripView(uriStr, table);
         return;
@@ -955,6 +1066,56 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
       );
       if (!conn) return;
       await openUriInDripView(formatDripDbUri(conn.dialect, conn.id));
+    }
+  );
+
+  const setDefaultDbCmd = vscode.commands.registerCommand(
+    "dripgrepDb.setDefaultDatabase",
+    async (node?: DbTreeNode) => {
+      if (!node || node.kind !== "database") return;
+      const latest = store.get(node.conn.id) ?? node.conn;
+      const remaining = (latest.extraSearchDatabases ?? []).filter(
+        (d) => d !== node.database
+      );
+      const { extraSearchDatabases: _prev, ...rest } = latest;
+      await store.save({
+        ...rest,
+        database: node.database,
+        ...(remaining.length > 0 ? { extraSearchDatabases: remaining } : {}),
+      });
+      await engineFor(latest.dialect, mysqlEngine, postgresEngine).closePool(
+        latest.id
+      );
+      treeProvider.refresh();
+    }
+  );
+
+  const includeInSearchCmd = vscode.commands.registerCommand(
+    "dripgrepDb.includeInSearch",
+    async (node?: DbTreeNode) => {
+      if (!node || node.kind !== "database" || node.isDefault) return;
+      const latest = store.get(node.conn.id) ?? node.conn;
+      const extras = [...(latest.extraSearchDatabases ?? [])];
+      if (!extras.includes(node.database)) {
+        extras.push(node.database);
+      }
+      await store.save({ ...latest, extraSearchDatabases: extras });
+    }
+  );
+
+  const removeFromSearchCmd = vscode.commands.registerCommand(
+    "dripgrepDb.removeFromSearch",
+    async (node?: DbTreeNode) => {
+      if (!node || node.kind !== "database" || node.isDefault) return;
+      const latest = store.get(node.conn.id) ?? node.conn;
+      const remaining = (latest.extraSearchDatabases ?? []).filter(
+        (d) => d !== node.database
+      );
+      const { extraSearchDatabases: _prev, ...rest } = latest;
+      await store.save({
+        ...rest,
+        ...(remaining.length > 0 ? { extraSearchDatabases: remaining } : {}),
+      });
     }
   );
 
@@ -994,11 +1155,21 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
   const refreshCmd = vscode.commands.registerCommand(
     "dripgrepDb.refreshSchema",
     async (node?: DbTreeNode) => {
-      if (node && "conn" in node) {
+      if (node && node.kind === "database") {
+        await engineFor(node.conn.dialect, mysqlEngine, postgresEngine).closePool(
+          node.conn.id,
+          node.database
+        );
+        treeProvider.refresh(node);
+      } else if (node && "conn" in node) {
         await engineFor(node.conn.dialect, mysqlEngine, postgresEngine).closePool(
           node.conn.id
         );
-        treeProvider.refresh(node.kind === "connection" ? node : undefined);
+        treeProvider.refresh(
+          node.kind === "connection" || node.kind === "otherDatabases"
+            ? node
+            : undefined
+        );
       } else {
         await Promise.all([mysqlEngine.disposeAll(), postgresEngine.disposeAll()]);
         treeProvider.refresh();
@@ -1041,6 +1212,9 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     editCmd,
     rotatePasswordCmd,
     openCmd,
+    setDefaultDbCmd,
+    includeInSearchCmd,
+    removeFromSearchCmd,
     testCmd,
     refreshCmd,
     deleteCmd,
@@ -1052,6 +1226,19 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     }
   );
 
+  const resolveParamsForUri = async (
+    uri: string
+  ): Promise<DbConnectionParams> => {
+    const parsed = parseDripDbUri(uri);
+    if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
+    const params = await store.getWithSecret(parsed.id);
+    if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+    if (parsed.database) {
+      return { ...params, database: parsed.database };
+    }
+    return params;
+  };
+
   const api: DripGrepDbApi = {
     version: 1,
 
@@ -1061,15 +1248,32 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
 
     async listConnections(): Promise<DataSearchSourceConnection[]> {
       await store.ready();
-      return store.list().map((c) => ({
-        id: c.id,
-        uri: formatDripDbUri(c.dialect, c.id),
-        name: c.name,
-        detail: `${c.user}@${c.host}:${c.port}/${c.database}`,
-        format: c.dialect,
-        defaultEnabled: c.defaultEnabled,
-        ...(c.allowWrite === true ? { allowWrite: true } : {}),
-      }));
+      const out: DataSearchSourceConnection[] = [];
+      for (const c of store.list()) {
+        const dbSuffix = c.database ? `/${c.database}` : "";
+        out.push({
+          id: c.id,
+          uri: formatDripDbUri(c.dialect, c.id),
+          name: c.name,
+          detail: `${c.user}@${c.host}:${c.port}${dbSuffix}`,
+          format: c.dialect,
+          defaultEnabled: c.database ? c.defaultEnabled : false,
+          ...(c.allowWrite === true ? { allowWrite: true } : {}),
+        });
+        for (const db of c.extraSearchDatabases ?? []) {
+          if (!db || db === c.database) continue;
+          out.push({
+            id: formatSearchSourceId(c.id, db),
+            uri: formatDripDbUri(c.dialect, c.id, db),
+            name: `${c.name} / ${db}`,
+            detail: `${c.user}@${c.host}:${c.port}/${db}`,
+            format: c.dialect,
+            defaultEnabled: true,
+            ...(c.allowWrite === true ? { allowWrite: true } : {}),
+          });
+        }
+      }
+      return out;
     },
 
     async search(
@@ -1079,20 +1283,41 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     ): Promise<void> {
       await store.ready();
       const opts = getEngineOptions();
-      const targetIds = new Set(query.connectionIds);
-      const conns = store.list().filter((c) => targetIds.has(c.id));
+      const allConns = store.list();
+      const knownIds = new Set(allConns.map((c) => c.id));
+      const byId = new Map(allConns.map((c) => [c.id, c]));
+      const seen = new Set<string>();
+      const targets: Array<{ conn: ConnectionMetadata; database: string; isExtra: boolean }> = [];
+      for (const reqId of query.connectionIds) {
+        const parsed = parseSearchSourceId(reqId, knownIds);
+        if (!parsed) continue;
+        const conn = byId.get(parsed.connId);
+        if (!conn) continue;
+        const effectiveDb = parsed.database ?? conn.database;
+        if (!effectiveDb) continue;
+        const dedupeKey = `${conn.id}\0${effectiveDb}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        targets.push({
+          conn,
+          database: effectiveDb,
+          isExtra: Boolean(parsed.database && parsed.database !== conn.database),
+        });
+      }
       await Promise.all(
-        conns.map(async (conn) => {
+        targets.map(async ({ conn, database, isExtra }) => {
           if (token.isCancellationRequested) return;
-          const params = await store.getWithSecret(conn.id);
-          if (!params || token.isCancellationRequested) return;
+          const baseParams = await store.getWithSecret(conn.id);
+          if (!baseParams || token.isCancellationRequested) return;
+          const params = { ...baseParams, database };
           const eng = engineFor(params.dialect, mysqlEngine, postgresEngine);
           await eng.searchConnection(
             params,
             query,
             opts,
             emit,
-            () => token.isCancellationRequested
+            () => token.isCancellationRequested,
+            isExtra ? formatDripDbUri(params.dialect, params.id, database) : undefined
           );
         })
       );
@@ -1114,16 +1339,17 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         requestId,
         recipientId: recipientExtensionId,
         trustedList: Array.isArray(trusted) ? trusted : [],
-        loadParams: () => store.getWithSecret(parsed.id),
+        loadParams: async () => {
+          const base = await store.getWithSecret(parsed.id);
+          if (!base) return null;
+          return parsed.database ? { ...base, database: parsed.database } : base;
+        },
         extensions: vscode.extensions,
       });
     },
 
     async getSchema(uri: string) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       return engineFor(params.dialect, mysqlEngine, postgresEngine).getSchema(
         params,
         getEngineOptions()
@@ -1131,10 +1357,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async getTableData(uri, table, page, pageSize, sortCol, sortDir, where) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       const opts = getEngineOptions();
       return engineFor(
         params.dialect,
@@ -1154,10 +1377,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async describeTable(uri, table) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       const opts = getEngineOptions();
       return engineFor(
         params.dialect,
@@ -1167,10 +1387,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async countTableRows(uri, table) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       const opts = getEngineOptions();
       return engineFor(
         params.dialect,
@@ -1180,10 +1397,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async runReadOnlyQuery(uri, sql) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       const opts = getEngineOptions();
       return engineFor(
         params.dialect,
@@ -1193,10 +1407,7 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
     },
 
     async executeUserSql(uri, sql, userOpts, token) {
-      const parsed = parseDripDbUri(uri);
-      if (!parsed) throw new Error(`Invalid DripDB URI: ${uri}`);
-      const params = await store.getWithSecret(parsed.id);
-      if (!params) throw new Error(`Connection '${parsed.id}' not found.`);
+      const params = await resolveParamsForUri(uri);
       if (!userOpts.readOnly && params.allowWrite !== true) {
         throw new Error(
           `Write access is disabled for connection "${params.name}". Enable Write Access in DripDB to run read/write SQL.`
@@ -1217,6 +1428,14 @@ export function activate(context: vscode.ExtensionContext): DripGrepDbApi {
         { ...userOpts, timeoutMs },
         engineOpts,
         token
+      );
+    },
+
+    async listDatabases(uri) {
+      const params = await resolveParamsForUri(uri);
+      return engineFor(params.dialect, mysqlEngine, postgresEngine).listDatabases(
+        params,
+        getEngineOptions()
       );
     },
   };

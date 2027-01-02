@@ -97,6 +97,15 @@ interface PoolEntry {
   pool: Pool;
 }
 
+function poolCacheKey(id: string, database: string): string {
+  return `${id}\0${database}`;
+}
+
+function poolKeyConnId(key: string): string {
+  const idx = key.indexOf("\0");
+  return idx >= 0 ? key.slice(0, idx) : key;
+}
+
 function connectionSignature(
   params: DbConnectionParams,
   connectTimeoutMs: number
@@ -311,15 +320,16 @@ export class PostgresEngine {
       MAX_TIMEOUT_MS
     );
     const sig = connectionSignature(params, safeConnectMs);
-    const existing = this.pools.get(params.id);
+    const key = poolCacheKey(params.id, params.database);
+    const existing = this.pools.get(key);
     if (existing && existing.signature === sig) {
       return existing.pool;
     }
     if (existing) {
       void existing.pool.end().catch(() => {});
-      this.pools.delete(params.id);
-      this.catalogs.delete(params.id);
-      this.inFlightCatalogs.delete(params.id);
+      this.pools.delete(key);
+      this.catalogs.delete(key);
+      this.inFlightCatalogs.delete(key);
     }
 
     const pgTls = buildPostgresTlsConfig(params.ssl, params.sslCertFingerprint256);
@@ -341,7 +351,7 @@ export class PostgresEngine {
     pool.on("error", () => {
       // Prevent unhandled 'error' events on idle client disconnects from crashing the extension host.
     });
-    this.pools.set(params.id, { signature: sig, pool });
+    this.pools.set(key, { signature: sig, pool });
     return pool;
   }
 
@@ -449,43 +459,65 @@ export class PostgresEngine {
     });
   }
 
-  public invalidateCatalog(id?: string): void {
-    if (id) {
-      this.catalogs.delete(id);
-      this.inFlightCatalogs.delete(id);
+  public invalidateCatalog(id?: string, database?: string): void {
+    if (id && database !== undefined) {
+      const key = poolCacheKey(id, database);
+      this.catalogs.delete(key);
+      this.inFlightCatalogs.delete(key);
+    } else if (id) {
+      for (const k of [...this.catalogs.keys()]) {
+        if (poolKeyConnId(k) === id) this.catalogs.delete(k);
+      }
+      for (const k of [...this.inFlightCatalogs.keys()]) {
+        if (poolKeyConnId(k) === id) this.inFlightCatalogs.delete(k);
+      }
     } else {
       this.catalogs.clear();
       this.inFlightCatalogs.clear();
     }
   }
 
-  public async closePool(id: string): Promise<void> {
-    this.catalogs.delete(id);
-    this.inFlightCatalogs.delete(id);
-    const entry = this.pools.get(id);
-    if (!entry) return;
-    this.pools.delete(id);
-    await entry.pool.end().catch(() => {});
+  public async closePool(id: string, database?: string): Promise<void> {
+    if (database !== undefined) {
+      const key = poolCacheKey(id, database);
+      this.catalogs.delete(key);
+      this.inFlightCatalogs.delete(key);
+      const entry = this.pools.get(key);
+      if (!entry) return;
+      this.pools.delete(key);
+      await entry.pool.end().catch(() => {});
+      return;
+    }
+    this.invalidateCatalog(id);
+    const entries: Pool[] = [];
+    for (const [k, entry] of [...this.pools.entries()]) {
+      if (poolKeyConnId(k) === id) {
+        this.pools.delete(k);
+        entries.push(entry.pool);
+      }
+    }
+    await Promise.all(entries.map((p) => p.end().catch(() => {})));
   }
 
   public async prunePools(activeIds: ReadonlySet<string>): Promise<void> {
-    const staleIds: string[] = [];
-    for (const id of this.pools.keys()) {
-      if (!activeIds.has(id)) {
-        staleIds.push(id);
+    const stalePools: Pool[] = [];
+    for (const [k, entry] of [...this.pools.entries()]) {
+      if (!activeIds.has(poolKeyConnId(k))) {
+        this.pools.delete(k);
+        stalePools.push(entry.pool);
       }
     }
-    for (const id of this.catalogs.keys()) {
-      if (!activeIds.has(id)) {
-        this.catalogs.delete(id);
+    for (const k of [...this.catalogs.keys()]) {
+      if (!activeIds.has(poolKeyConnId(k))) {
+        this.catalogs.delete(k);
       }
     }
-    for (const id of this.inFlightCatalogs.keys()) {
-      if (!activeIds.has(id)) {
-        this.inFlightCatalogs.delete(id);
+    for (const k of [...this.inFlightCatalogs.keys()]) {
+      if (!activeIds.has(poolKeyConnId(k))) {
+        this.inFlightCatalogs.delete(k);
       }
     }
-    await Promise.all(staleIds.map((id) => this.closePool(id)));
+    await Promise.all(stalePools.map((p) => p.end().catch(() => {})));
   }
 
   public async disposeAll(): Promise<void> {
@@ -568,12 +600,59 @@ export class PostgresEngine {
     }
   }
 
+  public async listDatabases(
+    params: DbConnectionParams,
+    opts?: EngineTimeoutOptions
+  ): Promise<string[]> {
+    const connectTimeoutMs = clampFiniteInt(
+      opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      100,
+      MAX_TIMEOUT_MS
+    );
+    const catalogTimeoutMs = clampFiniteInt(
+      opts?.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      DEFAULT_CATALOG_TIMEOUT_MS,
+      500,
+      MAX_TIMEOUT_MS
+    );
+    const pool = this.getPool(params, connectTimeoutMs);
+    const client = await this.acquireClient(pool, connectTimeoutMs);
+    const release = this.makeGuardedRelease(client);
+    let tainted = false;
+    try {
+      const res = await this.runWithPgTimeout(
+        pool,
+        client,
+        release,
+        async () => {
+          await client.query(`SET statement_timeout = ${catalogTimeoutMs}`);
+          return client.query<{ name: string }>(
+            "SELECT datname AS name FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname"
+          );
+        },
+        catalogTimeoutMs,
+        "dripgrepDb.catalogTimeoutMs"
+      );
+      return res.rows.map((r) => String(r.name ?? "")).filter((n) => n.length > 0);
+    } catch (err) {
+      tainted = true;
+      throw err;
+    } finally {
+      release(tainted);
+    }
+  }
+
   public async loadCatalog(
     params: DbConnectionParams,
     forceRefresh = false,
     opts?: EngineTimeoutOptions
   ): Promise<CatalogInfo> {
-    const cached = this.catalogs.get(params.id);
+    if (!params.database) {
+      return { database: "", loadedAt: Date.now(), tables: [] };
+    }
+    const key = poolCacheKey(params.id, params.database);
+    const cached = this.catalogs.get(key);
     if (
       !forceRefresh &&
       cached &&
@@ -584,7 +663,7 @@ export class PostgresEngine {
     }
 
     if (!forceRefresh) {
-      const existing = this.inFlightCatalogs.get(params.id);
+      const existing = this.inFlightCatalogs.get(key);
       if (existing) {
         return existing;
       }
@@ -608,13 +687,13 @@ export class PostgresEngine {
       connectTimeoutMs,
       catalogTimeoutMs
     ).finally(() => {
-      if (this.inFlightCatalogs.get(params.id) === loadPromise) {
-        this.inFlightCatalogs.delete(params.id);
+      if (this.inFlightCatalogs.get(key) === loadPromise) {
+        this.inFlightCatalogs.delete(key);
       }
     });
 
     if (!forceRefresh) {
-      this.inFlightCatalogs.set(params.id, loadPromise);
+      this.inFlightCatalogs.set(key, loadPromise);
     }
     return loadPromise;
   }
@@ -820,7 +899,7 @@ export class PostgresEngine {
       loadedAt: Date.now(),
       tables: [...tableMap.values()],
     };
-    this.catalogs.set(params.id, catalog);
+    this.catalogs.set(poolCacheKey(params.id, params.database), catalog);
     return catalog;
   }
 
@@ -829,8 +908,12 @@ export class PostgresEngine {
     query: DataSearchSourceQuery,
     options: SearchEngineOptions,
     emit: (events: SearchEvent[]) => void,
-    isCancelled: () => boolean
+    isCancelled: () => boolean,
+    uriOverride?: string
   ): Promise<void> {
+    if (!params.database) {
+      return;
+    }
     if (
       query.mode === "pattern" &&
       (query.scope === "values" || query.scope === "metadata")
@@ -838,13 +921,15 @@ export class PostgresEngine {
       return;
     }
 
-    const uri = formatDripDbUri(params.dialect, params.id);
+    const uri = uriOverride ?? formatDripDbUri(params.dialect, params.id);
     emit([
       {
         type: "begin",
         path: uri,
         format: "postgres",
-        displayName: params.name,
+        displayName: uriOverride
+          ? `${params.name} / ${params.database}`
+          : params.name,
         displayDetail: `${params.user}@${params.host}:${params.port}/${params.database}`,
       },
     ]);

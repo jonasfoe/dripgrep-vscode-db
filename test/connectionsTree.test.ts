@@ -69,15 +69,36 @@ describe("connectionsTree", () => {
     );
   });
 
-  it("renders RW badges, table commands, indexed columns, and error nodes", async () => {
+  it("renders level-2 active schemas with auto-expanded default, lazy Other schemas, and scoped IDs", async () => {
+    const connWithExtra: ConnectionMetadata = {
+      ...baseConn,
+      extraSearchDatabases: ["analytics"],
+    };
+    const rwConn: ConnectionMetadata = {
+      ...baseConn,
+      id: "c2",
+      name: "RW DB",
+      allowWrite: true,
+    };
+    const serverOnlyConn: ConnectionMetadata = {
+      ...baseConn,
+      id: "c3",
+      name: "MySQL Server",
+      database: "",
+    };
+
     const store = {
       onDidChange: () => ({ dispose() {} }),
-      ready: async () => [baseConn],
-      list: () => [baseConn, { ...baseConn, id: "c2", name: "RW DB", allowWrite: true }],
-      getWithSecret: async () => ({ ...baseConn, password: "pw", readOnly: true as const }),
+      ready: async () => [connWithExtra, rwConn, serverOnlyConn],
+      list: () => [connWithExtra, rwConn, serverOnlyConn],
+      getWithSecret: async (id: string) => ({
+        ...(id === "c3" ? serverOnlyConn : connWithExtra),
+        password: "pw",
+        readOnly: true as const,
+      }),
     };
-    const fakeCatalog = {
-      database: "chinook",
+    const fakeCatalog = (database: string) => ({
+      database,
       loadedAt: Date.now(),
       tables: [
         {
@@ -103,9 +124,15 @@ describe("connectionsTree", () => {
           ],
         },
       ],
+    });
+    const mysqlEngine = {
+      loadCatalog: async (p: { database: string }) => fakeCatalog(p.database),
+      listDatabases: async () => ["chinook", "analytics", "billing"],
     };
-    const mysqlEngine = { loadCatalog: async () => fakeCatalog };
-    const postgresEngine = { loadCatalog: async () => fakeCatalog };
+    const postgresEngine = {
+      loadCatalog: async (p: { database: string }) => fakeCatalog(p.database),
+      listDatabases: async () => ["postgres", "reporting"],
+    };
 
     const provider = new ConnectionsTreeProvider(
       store as any,
@@ -115,7 +142,7 @@ describe("connectionsTree", () => {
 
     try {
       const rootNodes = await provider.getChildren();
-      expect(rootNodes).toHaveLength(2);
+      expect(rootNodes).toHaveLength(3);
 
       const roItem = provider.getTreeItem(rootNodes[0]);
       expect(roItem.description).toBe("dev@127.0.0.1:3306/chinook");
@@ -126,9 +153,57 @@ describe("connectionsTree", () => {
       expect(rwItem.description).toBe("dev@127.0.0.1:3306/chinook · RW");
       expect(rwItem.tooltip).toContain("Access: Read/Write (.sql Runner)");
 
-      const tableNodes = await provider.getChildren(rootNodes[0]);
+      const serverItem = provider.getTreeItem(rootNodes[2]);
+      expect(serverItem.description).toBe("dev@127.0.0.1:3306");
+
+      // Connection -> [default DB (Expanded), extra pinned DB, Other schemas]
+      const dbNodes = await provider.getChildren(rootNodes[0]);
+      expect(dbNodes).toHaveLength(3);
+      expect(dbNodes[0]).toMatchObject({
+        kind: "database",
+        database: "chinook",
+        isDefault: true,
+        inSearch: true,
+      });
+      expect(provider.getTreeItem(dbNodes[0]).collapsibleState).toBe(2);
+      expect(provider.getTreeItem(dbNodes[0]).contextValue).toBe("databaseDefault");
+      expect(provider.getTreeItem(dbNodes[0]).description).toBe("default");
+
+      expect(dbNodes[1]).toMatchObject({
+        kind: "database",
+        database: "analytics",
+        isDefault: false,
+        inSearch: true,
+      });
+      expect(provider.getTreeItem(dbNodes[1]).collapsibleState).toBe(1);
+      expect(provider.getTreeItem(dbNodes[1]).contextValue).toBe("databaseSearchable");
+      expect(provider.getTreeItem(dbNodes[1]).description).toBe("in DripGrep");
+
+      expect(dbNodes[2]).toMatchObject({ kind: "otherDatabases" });
+      expect(provider.getTreeItem(dbNodes[2]).label).toBe("Other schemas");
+      expect(provider.getTreeItem(dbNodes[2]).collapsibleState).toBe(1);
+
+      // Server-only MySQL connection auto-expands Other schemas.
+      const serverChildren = await provider.getChildren(rootNodes[2]);
+      expect(serverChildren).toHaveLength(1);
+      expect(provider.getTreeItem(serverChildren[0]).collapsibleState).toBe(2);
+
+      // Expanding Other schemas excludes default + pinned schemas.
+      const otherDbs = await provider.getChildren(dbNodes[2]);
+      expect(otherDbs).toHaveLength(1);
+      expect(otherDbs[0]).toMatchObject({
+        kind: "database",
+        database: "billing",
+        isDefault: false,
+        inSearch: false,
+      });
+      expect(provider.getTreeItem(otherDbs[0]).contextValue).toBe("database");
+
+      // Tables and columns carry scoped IDs per database.
+      const tableNodes = await provider.getChildren(dbNodes[0]);
       expect(tableNodes).toHaveLength(1);
       const tableItem = provider.getTreeItem(tableNodes[0]);
+      expect(tableItem.id).toBe("tbl:c1:chinook:Track");
       expect(tableItem.description).toBe("~3503 rows");
       expect(tableItem.command).toMatchObject({
         command: "dripgrepDb.openInDripView",
@@ -136,6 +211,9 @@ describe("connectionsTree", () => {
 
       const colNodes = await provider.getChildren(tableNodes[0]);
       expect(colNodes).toHaveLength(2);
+      expect(provider.getTreeItem(colNodes[0]).id).toBe(
+        "col:c1:chinook:Track:TrackId"
+      );
       expect(provider.getTreeItem(colNodes[0]).description).toBe(
         "int · indexed"
       );
@@ -150,6 +228,12 @@ describe("connectionsTree", () => {
       });
       expect(errItem.label).toBe("Failed to load schema: boom");
       expect(provider.getConnectionUri(baseConn)).toBe("dripdb://mysql/c1");
+      expect(provider.getConnectionUri(baseConn, "chinook")).toBe(
+        "dripdb://mysql/c1"
+      );
+      expect(provider.getConnectionUri(baseConn, "analytics")).toBe(
+        "dripdb://mysql/c1/analytics"
+      );
     } finally {
       provider.dispose();
     }

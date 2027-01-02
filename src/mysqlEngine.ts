@@ -796,7 +796,10 @@ export class MysqlEngine {
     let colRows: mysql.RowDataPacket[];
     let statRows: mysql.RowDataPacket[];
 
-    const tablesSqlBody = `TABLE_NAME AS tableName, COALESCE(TABLE_ROWS, 0) AS estRows
+    const tablesSqlBody = `TABLE_NAME AS tableName,
+                TABLE_TYPE AS tableType,
+                TABLE_COMMENT AS tableComment,
+                COALESCE(TABLE_ROWS, 0) AS estRows
          FROM INFORMATION_SCHEMA.TABLES
          WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')
          ORDER BY TABLE_NAME`;
@@ -931,8 +934,20 @@ export class MysqlEngine {
     const tableMap = new Map<string, CatalogTable>();
     for (const r of tableRows) {
       const name = String(r.tableName);
+      const isView = String(r.tableType ?? "").toUpperCase() === "VIEW";
+      const tableType: "table" | "view" = isView ? "view" : "table";
+      const rawComment =
+        r.tableComment !== undefined && r.tableComment !== null
+          ? String(r.tableComment).trim()
+          : "";
+      const comment =
+        rawComment && !(isView && rawComment.toUpperCase() === "VIEW")
+          ? rawComment
+          : undefined;
       tableMap.set(name, {
         name,
+        tableType,
+        ...(comment ? { comment } : {}),
         estimatedRows: Number(r.estRows ?? 0),
         columns: [],
       });
@@ -1247,6 +1262,8 @@ export class MysqlEngine {
       return {
         tables: catalog.tables.map((t) => ({
           name: t.name,
+          ...(t.tableType ? { tableType: t.tableType } : {}),
+          ...(t.comment ? { comment: t.comment } : {}),
           rowCount: t.exactRowCount ?? t.estimatedRows,
           rowCountEstimated: t.exactRowCount === undefined,
           columns: t.columns.map((c) => ({
@@ -1556,6 +1573,58 @@ export class MysqlEngine {
         totalRows: arrayRows.length,
         timeMs,
       };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubPassword(msg, params.password));
+    }
+  }
+
+  public async getTableDdl(
+    params: MysqlConnectionParams,
+    table: string,
+    timeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+    opts?: EngineTimeoutOptions
+  ): Promise<{ ddl: string; objectType: "table" | "view" }> {
+    try {
+      const catalog = await this.loadCatalog(params, false, opts);
+      const tableInfo = catalog.tables.find((t) => t.name === table);
+      if (!tableInfo) {
+        throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
+      }
+      const objectType: "table" | "view" =
+        tableInfo.tableType === "view" ? "view" : "table";
+      const showSql =
+        objectType === "view"
+          ? `SHOW CREATE VIEW ${quoteMysqlIdent(tableInfo.name)}`
+          : `SHOW CREATE TABLE ${quoteMysqlIdent(tableInfo.name)}`;
+      const connectTimeoutMs =
+        opts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+      const pool = this.getPool(params, connectTimeoutMs);
+      const [rows] = await this.runManagedPoolQuery<
+        [mysql.RowDataPacket[], mysql.FieldPacket[]]
+      >(pool, showSql, undefined, timeoutMs, connectTimeoutMs);
+      const row = rows[0];
+      if (!row) {
+        throw new Error(`No DDL returned for '${table}'.`);
+      }
+      const targetKey = objectType === "view" ? "create view" : "create table";
+      let rawDdl: unknown;
+      for (const [k, v] of Object.entries(row)) {
+        if (k.toLowerCase() === targetKey) {
+          rawDdl = v;
+          break;
+        }
+      }
+      if (rawDdl === undefined) {
+        const vals = Object.values(row);
+        rawDdl = vals.length >= 2 ? vals[1] : vals[0];
+      }
+      const trimmed = String(rawDdl ?? "").trim();
+      if (!trimmed) {
+        throw new Error(`No DDL returned for '${table}'.`);
+      }
+      const ddl = trimmed.endsWith(";") ? trimmed : `${trimmed};`;
+      return { ddl, objectType };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(scrubPassword(msg, params.password));

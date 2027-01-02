@@ -206,6 +206,16 @@ export function createDripGrepDbApi(deps: ProviderApiDeps): DripGrepDbApi {
       ).describeTable(params, table, opts.queryTimeoutMs, opts);
     },
 
+    async getTableDdl(uri, table) {
+      const params = await resolveParamsForUri(uri);
+      const opts = getEngineOptions();
+      return engineFor(
+        params.dialect,
+        mysqlEngine,
+        postgresEngine
+      ).getTableDdl(params, table, opts.queryTimeoutMs, opts);
+    },
+
     async countTableRows(uri, table) {
       const params = await resolveParamsForUri(uri);
       const opts = getEngineOptions();

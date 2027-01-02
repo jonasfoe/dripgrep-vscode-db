@@ -145,6 +145,9 @@ test("MysqlEngine.getTableDdl returns SHOW CREATE TABLE/VIEW, rejects unknown ta
 
   const pool = {
     query: async (sql: string) => {
+      if (sql.includes("SELECT VERSION()") || sql.includes("INFORMATION_SCHEMA.")) {
+        return [[], []];
+      }
       seenSql.push(sql);
       if (sql === "SHOW CREATE TABLE `orders`") {
         return [[{ Table: "orders", "Create Table": "CREATE TABLE `orders` (`id` int PRIMARY KEY)" }], []];
@@ -400,4 +403,50 @@ test("MysqlEngine.getSchema and PostgresEngine.getSchema forward forceRefresh to
   await pg.getSchema(makePgParams());
   await pg.getSchema(makePgParams(), undefined, true);
   assert.deepEqual(pgCalls, [false, true]);
+});
+
+test("getTableDdl retries loadCatalog with forceRefresh on cache miss", async () => {
+  const mysql = new MysqlEngine();
+  const mysqlForces: boolean[] = [];
+  (mysql as unknown as { loadCatalog: (p: unknown, force?: boolean) => Promise<unknown> }).loadCatalog =
+    async (_p, force) => {
+      mysqlForces.push(Boolean(force));
+      return {
+        database: "chinook",
+        loadedAt: Date.now(),
+        tables: force
+          ? [{ name: "fresh_tbl", tableType: "table", estimatedRows: 0, columns: [] }]
+          : [],
+      };
+    };
+  (mysql as unknown as { getPool: () => unknown }).getPool = () => ({
+    query: async () => [[{ "Create Table": "CREATE TABLE `fresh_tbl` (`id` int)" }], []],
+  });
+  const mDdl = await mysql.getTableDdl(makeMysqlParams(), "fresh_tbl");
+  assert.equal(mDdl.ddl, "CREATE TABLE `fresh_tbl` (`id` int);");
+  assert.deepEqual(mysqlForces, [false, true]);
+
+  const pg = new PostgresEngine();
+  const pgForces: boolean[] = [];
+  (pg as unknown as { loadCatalog: (p: unknown, force?: boolean) => Promise<unknown> }).loadCatalog =
+    async (_p, force) => {
+      pgForces.push(Boolean(force));
+      return {
+        database: "chinook",
+        loadedAt: Date.now(),
+        tables: force
+          ? [{ name: "fresh_v", rawName: "fresh_v", schema: "public", tableType: "view", estimatedRows: 0, columns: [] }]
+          : [],
+      };
+    };
+  (pg as unknown as { getPool: () => unknown }).getPool = () => ({
+    connect: async () => ({
+      query: async (sql: string) =>
+        sql.includes("pg_get_viewdef") ? { rows: [{ viewdef: "SELECT 1" }] } : { rows: [] },
+      release: () => {},
+    }),
+  });
+  const pDdl = await pg.getTableDdl(makePgParams(), "fresh_v");
+  assert.equal(pDdl.objectType, "view");
+  assert.deepEqual(pgForces, [false, true]);
 });

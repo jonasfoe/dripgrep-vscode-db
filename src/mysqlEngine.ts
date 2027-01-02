@@ -1587,8 +1587,12 @@ export class MysqlEngine {
     opts?: EngineTimeoutOptions
   ): Promise<{ ddl: string; objectType: "table" | "view" }> {
     try {
-      const catalog = await this.loadCatalog(params, false, opts);
-      const tableInfo = catalog.tables.find((t) => t.name === table);
+      let catalog = await this.loadCatalog(params, false, opts);
+      let tableInfo = catalog.tables.find((t) => t.name === table);
+      if (!tableInfo) {
+        catalog = await this.loadCatalog(params, true, opts);
+        tableInfo = catalog.tables.find((t) => t.name === table);
+      }
       if (!tableInfo) {
         throw new Error(`Unknown table '${table}' in database '${params.database}'.`);
       }

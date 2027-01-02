@@ -244,7 +244,10 @@ export interface DataConnectionProviderApiV1 {
     requestId: string,
     recipientExtensionId?: string
   ): Promise<boolean>;
-  getSchema(uri: string): Promise<RemoteSchemaInfo>;
+  getSchema(
+    uri: string,
+    opts?: { forceRefresh?: boolean }
+  ): Promise<RemoteSchemaInfo>;
   getTableData(
     uri: string,
     table: string,

@@ -168,11 +168,12 @@ export function createDripGrepDbApi(deps: ProviderApiDeps): DripGrepDbApi {
       });
     },
 
-    async getSchema(uri: string) {
+    async getSchema(uri: string, getOpts?: { forceRefresh?: boolean }) {
       const params = await resolveParamsForUri(uri);
       return engineFor(params.dialect, mysqlEngine, postgresEngine).getSchema(
         params,
-        getEngineOptions()
+        getEngineOptions(),
+        Boolean(getOpts?.forceRefresh)
       );
     },
 

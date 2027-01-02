@@ -1174,10 +1174,11 @@ export class PostgresEngine {
 
   public async getSchema(
     params: DbConnectionParams,
-    opts?: EngineTimeoutOptions
+    opts?: EngineTimeoutOptions,
+    forceRefresh = false
   ): Promise<RemoteSchemaInfo> {
     try {
-      const catalog = await this.loadCatalog(params, false, opts);
+      const catalog = await this.loadCatalog(params, forceRefresh, opts);
       return {
         tables: catalog.tables.map((t) => ({
           name: t.name,

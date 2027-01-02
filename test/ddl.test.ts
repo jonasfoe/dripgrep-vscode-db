@@ -377,3 +377,27 @@ test("PostgresEngine.getSchema maps relkind and comments and getTableDdl formats
     'CREATE MATERIALIZED VIEW "analytics"."mv_totals" AS\nSELECT count(*) AS total FROM public.orders;\n\nCREATE UNIQUE INDEX idx_mv_totals ON analytics.mv_totals USING btree (total);'
   );
 });
+
+test("MysqlEngine.getSchema and PostgresEngine.getSchema forward forceRefresh to loadCatalog", async () => {
+  const mysql = new MysqlEngine();
+  const mysqlCalls: boolean[] = [];
+  (mysql as unknown as { loadCatalog: (p: unknown, force?: boolean) => Promise<unknown> }).loadCatalog =
+    async (_p, force) => {
+      mysqlCalls.push(Boolean(force));
+      return { database: "chinook", loadedAt: Date.now(), tables: [] };
+    };
+  await mysql.getSchema(makeMysqlParams());
+  await mysql.getSchema(makeMysqlParams(), undefined, true);
+  assert.deepEqual(mysqlCalls, [false, true]);
+
+  const pg = new PostgresEngine();
+  const pgCalls: boolean[] = [];
+  (pg as unknown as { loadCatalog: (p: unknown, force?: boolean) => Promise<unknown> }).loadCatalog =
+    async (_p, force) => {
+      pgCalls.push(Boolean(force));
+      return { database: "chinook", loadedAt: Date.now(), tables: [] };
+    };
+  await pg.getSchema(makePgParams());
+  await pg.getSchema(makePgParams(), undefined, true);
+  assert.deepEqual(pgCalls, [false, true]);
+});

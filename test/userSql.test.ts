@@ -21,6 +21,7 @@ vi.mock("mysql2/promise", async (importOriginal) => {
 import { ConnectionStore } from "../src/connectionStore";
 import {
   findReadOnlyEscapeReason,
+  getSingleStatementReadOnlyRejection,
   normalizeUserSqlTimeoutMs,
 } from "../src/engineCommon";
 import {
@@ -579,5 +580,66 @@ describe("user SQL guardrails and normalization", () => {
       hoisted.createConnectionImpl = null;
       await engine.disposeAll();
     }
+  });
+
+  it("gives targeted single-statement RO hints for ephemeral session and multi-statement queries and allows TABLE", () => {
+    // Benign SET statements point to Multi-statement mode instead of RW mode.
+    const mysqlSet = getSingleStatementReadOnlyRejection(
+      "SET @min_total = 10.00;",
+      "mysql"
+    );
+    expect(mysqlSet).toMatch(/Multi-statement/i);
+    expect(mysqlSet).toMatch(/isolated connection/i);
+    expect(mysqlSet).not.toMatch(/Enable Read\/Write/i);
+
+    const pgSet = getSingleStatementReadOnlyRejection(
+      "SET work_mem = '8MB';",
+      "postgres"
+    );
+    expect(pgSet).toMatch(/Multi-statement/i);
+    expect(pgSet).toMatch(/isolated connection/i);
+    expect(pgSet).not.toMatch(/Enable Read\/Write/i);
+
+    // Unsafe SET stays a Read-Only rejection (no benign session hint).
+    const unsafeSet = getSingleStatementReadOnlyRejection(
+      "SET SESSION transaction_read_only = 0;",
+      "mysql"
+    );
+    expect(unsafeSet).not.toMatch(/do not persist/i);
+    expect(unsafeSet).toMatch(/Read-Only mode only permits/i);
+
+    // Multi-statement selection points to Multi-statement mode.
+    expect(
+      getSingleStatementReadOnlyRejection("SELECT 1; SELECT 2;", "mysql")
+    ).toMatch(/Multiple SQL statements detected.*Multi-statement mode/i);
+
+    // USE <db> points to @dripview db= or Multi-statement mode.
+    const useMsg = getSingleStatementReadOnlyRejection("USE chinook;", "mysql");
+    expect(useMsg).toMatch(/-- @dripview db=<database>/i);
+    expect(useMsg).toMatch(/Multi-statement mode/i);
+
+    // Transaction control statements point to Multi-statement mode.
+    for (const tx of ["BEGIN;", "START TRANSACTION;", "COMMIT;"]) {
+      const msg = getSingleStatementReadOnlyRejection(tx, "postgres");
+      expect(msg, tx).toMatch(/Transaction control statements/i);
+      expect(msg, tx).toMatch(/Multi-statement mode/i);
+    }
+
+    // CREATE TEMPORARY TABLE points to Multi-statement mode.
+    const tmpMsg = getSingleStatementReadOnlyRejection(
+      "CREATE TEMPORARY TABLE t (a INT);",
+      "mysql"
+    );
+    expect(tmpMsg).toMatch(/Temporary tables/i);
+    expect(tmpMsg).toMatch(/Multi-statement mode/i);
+
+    // TABLE shorthand is allowed in both dialects.
+    expect(getSingleStatementReadOnlyRejection("TABLE Artist", "mysql")).toBeNull();
+    expect(getSingleStatementReadOnlyRejection('TABLE "Artist"', "postgres")).toBeNull();
+
+    // True writes still mention Enable Read/Write mode.
+    expect(
+      getSingleStatementReadOnlyRejection("DELETE FROM Artist", "mysql")
+    ).toMatch(/Enable Read\/Write mode/i);
   });
 });

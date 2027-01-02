@@ -23,6 +23,7 @@ import {
   EXACT_COUNT_MAX_ESTIMATE,
   findReadOnlyEscapeReason,
   formatMatchValue,
+  getSingleStatementReadOnlyRejection,
   isReadOnlySql,
   MAX_CACHED_POOLS,
   normalizeUserSqlTimeoutMs,
@@ -1710,10 +1711,11 @@ export class MysqlEngine {
             `Read-Only multi-statement mode does not permit ${escapeReason} (cannot run statements that may disable read-only protection or cause non-transactional side effects). Switch to Read/Write mode if allowed.`
           );
         }
-      } else if (!isReadOnlySql(sql, "mysql")) {
-        throw new Error(
-          "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, or read-only EXPLAIN. Enable Read/Write mode (if allowed) to run modifying statements."
-        );
+      } else {
+        const roError = getSingleStatementReadOnlyRejection(sql, "mysql");
+        if (roError) {
+          throw new Error(roError);
+        }
       }
     }
     if (token?.isCancellationRequested) {

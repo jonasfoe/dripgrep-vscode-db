@@ -165,6 +165,7 @@ const ALLOWED_READ_ONLY_LEADING_KEYWORDS = new Set([
   "SHOW",
   "DESCRIBE",
   "DESC",
+  "TABLE",
   "VALUES",
 ]);
 
@@ -348,6 +349,73 @@ export function findReadOnlyEscapeReason(
     }
   }
   return null;
+}
+
+export function getSingleStatementReadOnlyRejection(
+  sql: string,
+  dialect: DbDialect = "mysql"
+): string | null {
+  if (isReadOnlySql(sql, dialect)) {
+    return null;
+  }
+  if (typeof sql !== "string" || sql.trim().length === 0) {
+    return "SQL query is empty.";
+  }
+
+  let tokens: SqlToken[];
+  let hasExecutableComment: boolean;
+  let hasUnicodeEscapeIdent: boolean;
+  try {
+    ({ tokens, hasExecutableComment, hasUnicodeEscapeIdent } = tokenizeSql(
+      sql,
+      dialect
+    ));
+  } catch {
+    return "SQL syntax error (unterminated string, identifier, or comment).";
+  }
+  if (dialect === "mysql" && hasExecutableComment) {
+    return "MySQL/MariaDB executable comments (/*! ... */) are not permitted in Read-Only mode.";
+  }
+  if (hasUnicodeEscapeIdent) {
+    return 'PostgreSQL Unicode-escaped identifiers (U&"...") are not permitted in Read-Only mode.';
+  }
+  if (tokens.length === 0) {
+    return "SQL query is empty.";
+  }
+
+  for (let t = 0; t < tokens.length; t++) {
+    if (tokens[t].kind === "semi" && t < tokens.length - 1) {
+      return "Multiple SQL statements detected. Switch to Multi-statement mode (-- @dripview multi=true) or select a single statement — Read-Only mode remains active.";
+    }
+  }
+
+  const last = tokens[tokens.length - 1];
+  const effective = last.kind === "semi" ? tokens.slice(0, -1) : tokens;
+  const first = effective[0]?.kind === "word" ? effective[0].value : undefined;
+  const second = effective[1]?.kind === "word" ? effective[1].value : undefined;
+
+  if (first === "SET" && findReadOnlyEscapeReason(sql, dialect) === null) {
+    return "Session SET statements do not persist across separate single-statement runs (each run uses an isolated connection). Switch to Multi-statement mode (-- @dripview multi=true) and run SET together with your SELECT — Read-Only mode remains active.";
+  }
+  if (dialect === "mysql" && first === "USE") {
+    return "USE <database> does not persist across separate single-statement runs (each run uses an isolated connection). Set -- @dripview db=<database> or run USE together with your query in Multi-statement mode.";
+  }
+  if (
+    first === "BEGIN" ||
+    first === "START" ||
+    first === "COMMIT" ||
+    first === "ROLLBACK" ||
+    first === "SAVEPOINT"
+  ) {
+    return "Transaction control statements (BEGIN/COMMIT/ROLLBACK) do not persist across separate single-statement runs (each remote run uses an isolated connection). Run the full transaction block together in Multi-statement mode.";
+  }
+  if (first === "CREATE" && (second === "TEMP" || second === "TEMPORARY")) {
+    return "Temporary tables do not persist across separate single-statement runs (each remote run uses an isolated connection). Run temporary table statements together with your query in Multi-statement mode.";
+  }
+
+  return dialect === "mysql"
+    ? "Read-Only mode only permits SELECT, WITH, SHOW, DESCRIBE, TABLE, or read-only EXPLAIN. Enable Read/Write mode (if allowed) to run modifying statements."
+    : "Read-Only mode only permits SELECT, WITH, SHOW, TABLE, read-only EXPLAIN, or VALUES. Enable Read/Write mode (if allowed) to run modifying statements.";
 }
 
 export function containsReadOnlyEscape(

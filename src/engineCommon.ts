@@ -4,7 +4,19 @@ import {
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_QUERY_TIMEOUT_MS,
 } from "./timeout";
-import type { DbConnectionParams, DbDialect } from "./types";
+import type { ConnectionMetadata, DbConnectionParams, DbDialect } from "./types";
+
+export function dialectLabel(dialect: DbDialect): string {
+  return dialect === "postgres" ? "PostgreSQL" : "MySQL";
+}
+
+export function formatEndpoint(
+  conn: Pick<ConnectionMetadata, "user" | "host" | "port" | "database">,
+  database?: string
+): string {
+  const db = database !== undefined ? database : conn.database;
+  return `${conn.user}@${conn.host}:${conn.port}${db ? `/${db}` : ""}`;
+}
 
 export {
   DEFAULT_CATALOG_TIMEOUT_MS,

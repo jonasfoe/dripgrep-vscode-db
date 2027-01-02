@@ -1,5 +1,10 @@
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
+import {
+  dialectLabel,
+  formatEndpoint,
+  scrubPassword,
+} from "./engineCommon";
 import { formatDripDbUri } from "./glob";
 import { MysqlEngine, type EngineTimeoutOptions } from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
@@ -8,7 +13,6 @@ import type {
   CatalogInfo,
   CatalogTable,
   ConnectionMetadata,
-  DbDialect,
 } from "./types";
 
 export type DbTreeNode =
@@ -19,6 +23,7 @@ export type DbTreeNode =
       database: string;
       isDefault: boolean;
       inSearch: boolean;
+      fromOtherDatabases?: boolean;
     }
   | { kind: "otherDatabases"; conn: ConnectionMetadata }
   | {
@@ -36,10 +41,6 @@ export type DbTreeNode =
     }
   | { kind: "error"; conn: ConnectionMetadata; message: string };
 
-function dialectLabel(dialect: DbDialect): string {
-  return dialect === "postgres" ? "PostgreSQL" : "MySQL";
-}
-
 export function formatTlsBadge(conn: ConnectionMetadata): string {
   if (conn.ssl === "require") return "TLS: CA-verified";
   if (conn.ssl === "pin-cert") {
@@ -50,11 +51,6 @@ export function formatTlsBadge(conn: ConnectionMetadata): string {
   }
   if (conn.ssl === "skip-verify") return "TLS: Encrypted (skip-verify)";
   return "TLS: Disabled";
-}
-
-function formatEndpoint(conn: ConnectionMetadata, database?: string): string {
-  const db = database !== undefined ? database : conn.database;
-  return `${conn.user}@${conn.host}:${conn.port}${db ? `/${db}` : ""}`;
 }
 
 export class ConnectionsTreeProvider
@@ -104,7 +100,7 @@ export class ConnectionsTreeProvider
           ? vscode.TreeItemCollapsibleState.Expanded
           : vscode.TreeItemCollapsibleState.Collapsed
       );
-      item.id = `db:${node.conn.id}:${node.database}`;
+      item.id = `${node.fromOtherDatabases ? "otherDb" : "db"}:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}`;
       item.contextValue = node.isDefault
         ? "databaseDefault"
         : node.inSearch
@@ -151,7 +147,7 @@ export class ConnectionsTreeProvider
         node.table.name,
         vscode.TreeItemCollapsibleState.Collapsed
       );
-      item.id = `tbl:${node.conn.id}:${node.database}:${node.table.name}`;
+      item.id = `tbl:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}:${encodeURIComponent(node.table.name)}`;
       item.contextValue = "table";
       item.description =
         node.table.estimatedRows >= 0
@@ -171,7 +167,7 @@ export class ConnectionsTreeProvider
         node.col.column,
         vscode.TreeItemCollapsibleState.None
       );
-      item.id = `col:${node.conn.id}:${node.database}:${node.table.name}:${node.col.column}`;
+      item.id = `col:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}:${encodeURIComponent(node.table.name)}:${encodeURIComponent(node.col.column)}`;
       item.contextValue = "column";
       const idxTag = node.col.indexed ? " · indexed" : "";
       item.description = `${node.col.columnType || node.col.dataType}${idxTag}`;
@@ -222,9 +218,11 @@ export class ConnectionsTreeProvider
     }
 
     if (element.kind === "otherDatabases") {
+      let loadedPassword: string | undefined;
       try {
         const params = await this.store.getWithSecret(element.conn.id);
         if (!params) return [];
+        loadedPassword = params.password;
         const timeoutOpts = this.getTimeoutOptions();
         const allDbs =
           params.dialect === "postgres"
@@ -242,17 +240,21 @@ export class ConnectionsTreeProvider
             database: db,
             isDefault: false,
             inSearch: false,
+            fromOtherDatabases: true,
           }));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = loadedPassword ? scrubPassword(raw, loadedPassword) : raw;
         return [{ kind: "error", conn: element.conn, message }];
       }
     }
 
     if (element.kind === "database") {
+      let loadedPassword: string | undefined;
       try {
         const params = await this.store.getWithSecret(element.conn.id);
         if (!params) return [];
+        loadedPassword = params.password;
         const timeoutOpts = this.getTimeoutOptions();
         const dbParams = { ...params, database: element.database };
         const catalog: CatalogInfo =
@@ -266,7 +268,8 @@ export class ConnectionsTreeProvider
           table,
         }));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = loadedPassword ? scrubPassword(raw, loadedPassword) : raw;
         return [{ kind: "error", conn: element.conn, message }];
       }
     }

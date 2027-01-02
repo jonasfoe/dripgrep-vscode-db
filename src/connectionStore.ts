@@ -1,3 +1,4 @@
+import { isValidDatabaseSegment } from "./glob";
 import type { ConnectionMetadata, DbConnectionParams } from "./types";
 
 export const CONNECTIONS_KEY = "dripgrepDb.connections.v1";
@@ -64,11 +65,36 @@ function sanitizeConnectionMetadata(
     ssl: meta.ssl,
     defaultEnabled: Boolean(meta.defaultEnabled),
   };
-  if (typeof meta.sslCertFingerprint256 === "string") {
-    clean.sslCertFingerprint256 = meta.sslCertFingerprint256;
+  if (meta.ssl === "pin-cert") {
+    if (typeof meta.sslCertFingerprint256 === "string") {
+      clean.sslCertFingerprint256 = meta.sslCertFingerprint256;
+    }
+    if (typeof meta.sslCertSummary === "string") {
+      clean.sslCertSummary = meta.sslCertSummary;
+    }
   }
-  if (typeof meta.sslCertSummary === "string") {
-    clean.sslCertSummary = meta.sslCertSummary;
+  if (meta.allowWrite === true) {
+    clean.allowWrite = true;
+  }
+  if (Array.isArray(meta.extraSearchDatabases)) {
+    const seen = new Set<string>();
+    const extras: string[] = [];
+    for (const raw of meta.extraSearchDatabases) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (
+        !isValidDatabaseSegment(trimmed) ||
+        trimmed === meta.database ||
+        seen.has(trimmed)
+      ) {
+        continue;
+      }
+      seen.add(trimmed);
+      extras.push(trimmed);
+    }
+    if (extras.length > 0) {
+      clean.extraSearchDatabases = extras;
+    }
   }
   return clean;
 }

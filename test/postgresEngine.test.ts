@@ -71,7 +71,7 @@ test("PostgresEngine skips automatic COUNT(*) on large tables, probes hasMore vi
     readOnly: true,
   };
 
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "prod",
     loadedAt: Date.now(),
     tables: [
@@ -184,7 +184,7 @@ test("PostgresEngine emits tables first under schema browse and honors maxMatche
     readOnly: true,
   };
 
-  engine.catalogs.set(params.id, {
+  engine.catalogs.set(`${params.id}\0${params.database}`, {
     database: "prod",
     loadedAt: Date.now(),
     tables: [

@@ -1,5 +1,10 @@
 import * as vscode from "vscode";
 import { ConnectionStore } from "./connectionStore";
+import {
+  dialectLabel,
+  formatEndpoint,
+  scrubPassword,
+} from "./engineCommon";
 import { formatDripDbUri } from "./glob";
 import { MysqlEngine, type EngineTimeoutOptions } from "./mysqlEngine";
 import { PostgresEngine } from "./postgresEngine";
@@ -8,18 +13,33 @@ import type {
   CatalogInfo,
   CatalogTable,
   ConnectionMetadata,
-  DbDialect,
 } from "./types";
 
 export type DbTreeNode =
   | { kind: "connection"; conn: ConnectionMetadata }
-  | { kind: "table"; conn: ConnectionMetadata; table: CatalogTable }
-  | { kind: "column"; conn: ConnectionMetadata; table: CatalogTable; col: CatalogColumn }
+  | {
+      kind: "database";
+      conn: ConnectionMetadata;
+      database: string;
+      isDefault: boolean;
+      inSearch: boolean;
+      fromOtherDatabases?: boolean;
+    }
+  | { kind: "otherDatabases"; conn: ConnectionMetadata }
+  | {
+      kind: "table";
+      conn: ConnectionMetadata;
+      database: string;
+      table: CatalogTable;
+    }
+  | {
+      kind: "column";
+      conn: ConnectionMetadata;
+      database: string;
+      table: CatalogTable;
+      col: CatalogColumn;
+    }
   | { kind: "error"; conn: ConnectionMetadata; message: string };
-
-function dialectLabel(dialect: DbDialect): string {
-  return dialect === "postgres" ? "PostgreSQL" : "MySQL";
-}
 
 export function formatTlsBadge(conn: ConnectionMetadata): string {
   if (conn.ssl === "require") return "TLS: CA-verified";
@@ -63,9 +83,62 @@ export class ConnectionsTreeProvider
       );
       item.id = `conn:${node.conn.id}`;
       item.contextValue = "connection";
-      item.description = `${node.conn.user}@${node.conn.host}:${node.conn.port}/${node.conn.database}`;
-      item.tooltip = `${dialectLabel(node.conn.dialect)} (${item.description}) · ${formatTlsBadge(node.conn)}`;
+      const endpoint = formatEndpoint(node.conn);
+      const accessBadge = node.conn.allowWrite
+        ? "Access: Read/Write (.sql Runner)"
+        : "Access: Read-Only";
+      item.description = node.conn.allowWrite ? `${endpoint} · RW` : endpoint;
+      item.tooltip = `${dialectLabel(node.conn.dialect)} (${endpoint}) · ${formatTlsBadge(node.conn)} · ${accessBadge}`;
       item.iconPath = new vscode.ThemeIcon("database");
+      return item;
+    }
+
+    if (node.kind === "database") {
+      const item = new vscode.TreeItem(
+        node.database,
+        node.isDefault
+          ? vscode.TreeItemCollapsibleState.Expanded
+          : vscode.TreeItemCollapsibleState.Collapsed
+      );
+      item.id = `${node.fromOtherDatabases ? "otherDb" : "db"}:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}`;
+      item.contextValue = node.isDefault
+        ? "databaseDefault"
+        : node.inSearch
+          ? "databaseSearchable"
+          : "database";
+      item.description = node.isDefault
+        ? node.conn.defaultEnabled
+          ? "default"
+          : "default · search off"
+        : node.inSearch
+          ? "in DripGrep"
+          : undefined;
+      item.iconPath = new vscode.ThemeIcon(
+        node.isDefault ? "database" : node.inSearch ? "search" : "symbol-namespace"
+      );
+      const noun = node.conn.dialect === "mysql" ? "schema" : "database";
+      const suffix = node.isDefault
+        ? " · Default"
+        : node.inSearch
+          ? " · Included in DripGrep Search"
+          : "";
+      item.tooltip = `${dialectLabel(node.conn.dialect)} ${noun} (${formatEndpoint(node.conn, node.database)})${suffix}`;
+      return item;
+    }
+
+    if (node.kind === "otherDatabases") {
+      const label =
+        node.conn.dialect === "mysql" ? "Other schemas" : "Other databases";
+      const item = new vscode.TreeItem(
+        label,
+        !node.conn.database
+          ? vscode.TreeItemCollapsibleState.Expanded
+          : vscode.TreeItemCollapsibleState.Collapsed
+      );
+      item.id = `otherDbs:${node.conn.id}`;
+      item.contextValue = "otherDatabases";
+      item.iconPath = new vscode.ThemeIcon("folder-library");
+      item.tooltip = `Browse additional ${node.conn.dialect === "mysql" ? "schemas" : "databases"} on this server`;
       return item;
     }
 
@@ -74,7 +147,7 @@ export class ConnectionsTreeProvider
         node.table.name,
         vscode.TreeItemCollapsibleState.Collapsed
       );
-      item.id = `tbl:${node.conn.id}:${node.table.name}`;
+      item.id = `tbl:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}:${encodeURIComponent(node.table.name)}`;
       item.contextValue = "table";
       item.description =
         node.table.estimatedRows >= 0
@@ -94,7 +167,7 @@ export class ConnectionsTreeProvider
         node.col.column,
         vscode.TreeItemCollapsibleState.None
       );
-      item.id = `col:${node.conn.id}:${node.table.name}:${node.col.column}`;
+      item.id = `col:${encodeURIComponent(node.conn.id)}:${encodeURIComponent(node.database)}:${encodeURIComponent(node.table.name)}:${encodeURIComponent(node.col.column)}`;
       item.contextValue = "column";
       const idxTag = node.col.indexed ? " · indexed" : "";
       item.description = `${node.col.columnType || node.col.dataType}${idxTag}`;
@@ -120,21 +193,83 @@ export class ConnectionsTreeProvider
     }
 
     if (element.kind === "connection") {
+      const nodes: DbTreeNode[] = [];
+      if (element.conn.database) {
+        nodes.push({
+          kind: "database",
+          conn: element.conn,
+          database: element.conn.database,
+          isDefault: true,
+          inSearch: element.conn.defaultEnabled,
+        });
+      }
+      for (const db of element.conn.extraSearchDatabases ?? []) {
+        if (!db || db === element.conn.database) continue;
+        nodes.push({
+          kind: "database",
+          conn: element.conn,
+          database: db,
+          isDefault: false,
+          inSearch: true,
+        });
+      }
+      nodes.push({ kind: "otherDatabases", conn: element.conn });
+      return nodes;
+    }
+
+    if (element.kind === "otherDatabases") {
+      let loadedPassword: string | undefined;
       try {
         const params = await this.store.getWithSecret(element.conn.id);
         if (!params) return [];
+        loadedPassword = params.password;
         const timeoutOpts = this.getTimeoutOptions();
+        const allDbs =
+          params.dialect === "postgres"
+            ? await this.postgresEngine.listDatabases(params, timeoutOpts)
+            : await this.mysqlEngine.listDatabases(params, timeoutOpts);
+        const hidden = new Set<string>(element.conn.extraSearchDatabases ?? []);
+        if (element.conn.database) {
+          hidden.add(element.conn.database);
+        }
+        return allDbs
+          .filter((db) => !hidden.has(db))
+          .map((db) => ({
+            kind: "database" as const,
+            conn: element.conn,
+            database: db,
+            isDefault: false,
+            inSearch: false,
+            fromOtherDatabases: true,
+          }));
+      } catch (err: unknown) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = loadedPassword ? scrubPassword(raw, loadedPassword) : raw;
+        return [{ kind: "error", conn: element.conn, message }];
+      }
+    }
+
+    if (element.kind === "database") {
+      let loadedPassword: string | undefined;
+      try {
+        const params = await this.store.getWithSecret(element.conn.id);
+        if (!params) return [];
+        loadedPassword = params.password;
+        const timeoutOpts = this.getTimeoutOptions();
+        const dbParams = { ...params, database: element.database };
         const catalog: CatalogInfo =
           params.dialect === "postgres"
-            ? await this.postgresEngine.loadCatalog(params, false, timeoutOpts)
-            : await this.mysqlEngine.loadCatalog(params, false, timeoutOpts);
+            ? await this.postgresEngine.loadCatalog(dbParams, false, timeoutOpts)
+            : await this.mysqlEngine.loadCatalog(dbParams, false, timeoutOpts);
         return catalog.tables.map((table) => ({
           kind: "table",
           conn: element.conn,
+          database: element.database,
           table,
         }));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = loadedPassword ? scrubPassword(raw, loadedPassword) : raw;
         return [{ kind: "error", conn: element.conn, message }];
       }
     }
@@ -143,6 +278,7 @@ export class ConnectionsTreeProvider
       return element.table.columns.map((col) => ({
         kind: "column",
         conn: element.conn,
+        database: element.database,
         table: element.table,
         col,
       }));
@@ -151,8 +287,10 @@ export class ConnectionsTreeProvider
     return [];
   }
 
-  public getConnectionUri(conn: ConnectionMetadata): string {
-    return formatDripDbUri(conn.dialect, conn.id);
+  public getConnectionUri(conn: ConnectionMetadata, database?: string): string {
+    return database && database !== conn.database
+      ? formatDripDbUri(conn.dialect, conn.id, database)
+      : formatDripDbUri(conn.dialect, conn.id);
   }
 
   public dispose(): void {

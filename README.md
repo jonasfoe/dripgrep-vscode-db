@@ -58,10 +58,12 @@
 ## Features
 
 - **Shared connection store** — Add and manage MySQL, MariaDB, and PostgreSQL connections once via the **DripDB Connections** view or by pasting a connection URI.
+- **Multi-schema browsing** — Browse sibling schemas or databases under one connection, switch the default database, and opt extra schemas into DripGrep search.
 - **Secure credentials & TLS** — Passwords stay in VS Code `SecretStorage`; connections default to strict TLS verification with built-in Trust-On-First-Use (TOFU) certificate pinning.
 - **Live schema & value search in DripGrep** — Search cached database schemas with zero table scans, or press `Enter` in `Col : Value` mode for read-only parameterized lookups.
 - **Direct browsing & SQL joins in DripView** — Open live databases in DripView tabs or attach them alongside Parquet, CSV, DuckDB, or SQLite files for cross-source SQL joins.
-- **Read-only safety guardrails** — Enforces server-side query timeouts, automatic column-type filtering, wildcard protection, and optional indexed-column limits.
+- **Interactive `.sql` runner backend** — Execute single or multi-statement SQL scripts from DripView on isolated connections with cooperative cancellation and opt-in per-connection Write Access.
+- **Read-only by default** — Keeps DripGrep search, table browsing, and AI tools strictly read-only with server-side timeouts, wildcard protection, and indexed-column limits.
 
 ## Drip Ecosystem
 
@@ -70,6 +72,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 | Project | Role | Links |
 | --- | --- | --- |
 | **DripDB** *(this extension)* | Secure MySQL & PostgreSQL connection provider (`dripgrep.dripdb`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode-db) |
+| **DripDB MCP** | Optional MySQL, MariaDB & PostgreSQL MCP server with per-tool gates (`dripgrep.dripdb-mcp`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripdb-mcp) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripdb-mcp) · [GitHub](https://github.com/jonasfoe/dripdb-mcp) |
 | **DripGrep** | `Ctrl+Shift+F`-style Data Search sidebar (`dripgrep.dripgrep`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripgrep) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripgrep) · [GitHub](https://github.com/jonasfoe/dripgrep-vscode) |
 | **DripView** | DuckDB, Parquet, Arrow, SQLite, Excel & CSV/TSV viewer + `/dripview` AI (`dripgrep.dripview`) | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=dripgrep.dripview) · [Open VSX](https://open-vsx.org/extension/dripgrep/dripview) · [GitHub](https://github.com/jonasfoe/dripview) |
 | **`dripgrep` CLI** | Standalone Rust CLI & Python (`uvx dripgrep`) search engine | [GitHub](https://github.com/jonasfoe/dripgrep) |
@@ -79,6 +82,7 @@ Each tool works standalone and integrates seamlessly when installed together (`c
 - `dripgrepDb.connectTimeoutMs` (default `10000`) — Connection, TLS probe, and pool-acquire timeout in ms (`1000`–`60000`).
 - `dripgrepDb.catalogTimeoutMs` (default `15000`) — Timeout in ms for loading database schema catalogs and connection-test metadata (`1000`–`120000`).
 - `dripgrepDb.queryTimeoutMs` (default `5000`) — `MAX_EXECUTION_TIME` (MySQL) / `max_statement_time` (MariaDB) / `statement_timeout` (PostgreSQL) and client-side cancel timeout in ms (`500`–`300000`).
+- `dripgrepDb.userSqlTimeoutMs` (default `60000`) — Timeout in ms for interactive `.sql` file execution via DripView (`0` disables the timeout).
 - `dripgrepDb.indexedColumnsOnly` (default `false`) — Skip unindexed columns in `Col : Value` searches.
 - `dripgrepDb.maxUnindexedTableRows` (default `500000`) — Skip unindexed columns on large tables (`0` disables).
 - `dripgrepDb.maxMatchesPerTable` (default `100`) — Max rows returned per table/column query.

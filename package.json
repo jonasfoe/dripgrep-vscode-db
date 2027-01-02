@@ -67,7 +67,10 @@
     "onCommand:dripgrepDb.openInDripView",
     "onCommand:dripgrepDb.testConnection",
     "onCommand:dripgrepDb.deleteConnection",
-    "onCommand:dripgrepDb.refreshSchema"
+    "onCommand:dripgrepDb.refreshSchema",
+    "onCommand:dripgrepDb.setDefaultDatabase",
+    "onCommand:dripgrepDb.includeInSearch",
+    "onCommand:dripgrepDb.removeFromSearch"
   ],
   "contributes": {
     "views": {
@@ -113,9 +116,35 @@
         "command": "dripgrepDb.refreshSchema",
         "title": "DripDB: Refresh Schema",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "dripgrepDb.setDefaultDatabase",
+        "title": "DripDB: Set as Default Database"
+      },
+      {
+        "command": "dripgrepDb.includeInSearch",
+        "title": "DripDB: Include in DripGrep Search"
+      },
+      {
+        "command": "dripgrepDb.removeFromSearch",
+        "title": "DripDB: Remove from DripGrep Search"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "dripgrepDb.setDefaultDatabase",
+          "when": "false"
+        },
+        {
+          "command": "dripgrepDb.includeInSearch",
+          "when": "false"
+        },
+        {
+          "command": "dripgrepDb.removeFromSearch",
+          "when": "false"
+        }
+      ],
       "view/title": [
         {
           "command": "dripgrepDb.addConnection",
@@ -131,8 +160,23 @@
       "view/item/context": [
         {
           "command": "dripgrepDb.openInDripView",
-          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == table)",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == databaseDefault || viewItem == databaseSearchable || viewItem == database || viewItem == table)",
           "group": "inline"
+        },
+        {
+          "command": "dripgrepDb.setDefaultDatabase",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == database || viewItem == databaseSearchable)",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.includeInSearch",
+          "when": "view == dripgrepDb.connectionsView && viewItem == database",
+          "group": "1_actions"
+        },
+        {
+          "command": "dripgrepDb.removeFromSearch",
+          "when": "view == dripgrepDb.connectionsView && viewItem == databaseSearchable",
+          "group": "1_actions"
         },
         {
           "command": "dripgrepDb.testConnection",
@@ -151,7 +195,7 @@
         },
         {
           "command": "dripgrepDb.refreshSchema",
-          "when": "view == dripgrepDb.connectionsView && viewItem == connection",
+          "when": "view == dripgrepDb.connectionsView && (viewItem == connection || viewItem == databaseDefault || viewItem == databaseSearchable || viewItem == database || viewItem == otherDatabases)",
           "group": "1_actions"
         },
         {
@@ -187,6 +231,14 @@
           "minimum": 500,
           "maximum": 300000,
           "description": "Statement execution timeout in milliseconds for live database queries (MySQL MAX_EXECUTION_TIME / PostgreSQL statement_timeout)."
+        },
+        "dripgrepDb.userSqlTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "default": 60000,
+          "minimum": 0,
+          "maximum": 600000,
+          "description": "Timeout in milliseconds for interactive .sql file execution via DripView (0 disables the timeout)."
         },
         "dripgrepDb.indexedColumnsOnly": {
           "type": "boolean",

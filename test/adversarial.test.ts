@@ -127,7 +127,7 @@ function setEngineCatalog(
   catalog: CatalogInfo
 ): void {
   (engine as unknown as { catalogs: Map<string, CatalogInfo> }).catalogs.set(
-    id,
+    `${id}\0${catalog.database}`,
     catalog
   );
 }

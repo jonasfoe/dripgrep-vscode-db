@@ -27,14 +27,33 @@ export type WherePredicate =
       isString: boolean;
     };
 
-export function formatDripDbUri(dialect: DbDialect, id: string): string {
-  return `dripdb://${dialect}/${encodeURIComponent(id)}`;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function isValidDatabaseSegment(value: string): boolean {
+  if (!value || !value.trim()) return false;
+  if (value === "." || value === ".." || value.includes("/")) return false;
+  if (CONTROL_CHAR_RE.test(value)) return false;
+  return true;
+}
+
+export function formatDripDbUri(
+  dialect: DbDialect,
+  id: string,
+  database?: string
+): string {
+  const base = `dripdb://${dialect}/${encodeURIComponent(id)}`;
+  if (database && database.length > 0) {
+    return `${base}/${encodeURIComponent(database)}`;
+  }
+  return base;
 }
 
 export function parseDripDbUri(
   rawUri: string
-): { dialect: DbDialect; id: string } | null {
-  const match = /^dripdb:\/\/([a-z0-9_-]+)\/([^/?#]+)$/i.exec(rawUri.trim());
+): { dialect: DbDialect; id: string; database?: string } | null {
+  const match = /^dripdb:\/\/([a-z0-9_-]+)\/([^/?#]+)(?:\/([^/?#]+))?$/i.exec(
+    rawUri.trim()
+  );
   if (!match) return null;
   const dialect = match[1].toLowerCase();
   if (dialect !== "mysql" && dialect !== "postgres") return null;
@@ -44,8 +63,51 @@ export function parseDripDbUri(
   } catch {
     return null;
   }
-  if (!id) return null;
+  if (!isValidDatabaseSegment(id)) return null;
+  if (match[3] !== undefined) {
+    let database: string;
+    try {
+      database = decodeURIComponent(match[3]);
+    } catch {
+      return null;
+    }
+    if (!isValidDatabaseSegment(database)) {
+      return null;
+    }
+    return { dialect, id, database };
+  }
   return { dialect, id };
+}
+
+export function formatSearchSourceId(
+  connId: string,
+  extraDatabase?: string
+): string {
+  if (extraDatabase && extraDatabase.length > 0) {
+    return `${connId}::${encodeURIComponent(extraDatabase)}`;
+  }
+  return connId;
+}
+
+export function parseSearchSourceId(
+  rawId: string,
+  knownConnIds: ReadonlySet<string>
+): { connId: string; database?: string } | null {
+  if (knownConnIds.has(rawId)) {
+    return { connId: rawId };
+  }
+  const sep = rawId.lastIndexOf("::");
+  if (sep <= 0) return null;
+  const prefix = rawId.slice(0, sep);
+  if (!knownConnIds.has(prefix)) return null;
+  let database: string;
+  try {
+    database = decodeURIComponent(rawId.slice(sep + 2));
+  } catch {
+    return null;
+  }
+  if (!isValidDatabaseSegment(database)) return null;
+  return { connId: prefix, database };
 }
 
 export function quoteMysqlIdent(name: string): string {

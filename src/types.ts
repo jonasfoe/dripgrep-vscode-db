@@ -14,11 +14,13 @@ export interface ConnectionMetadata {
   sslCertFingerprint256?: string;
   sslCertSummary?: string;
   defaultEnabled: boolean;
+  allowWrite?: boolean;
+  extraSearchDatabases?: string[];
 }
 
 export interface DbConnectionParams extends ConnectionMetadata {
   password: string;
-  readOnly: true;
+  readOnly?: boolean;
 }
 
 export type MysqlConnectionParams = DbConnectionParams;
@@ -129,6 +131,7 @@ export interface DataSearchSourceConnection {
   detail: string;
   format: DbDialect;
   defaultEnabled: boolean;
+  allowWrite?: boolean;
 }
 
 export interface DataSearchSourceQuery {
@@ -192,6 +195,43 @@ export interface RemoteWhereFilter {
   matchCase?: boolean;
 }
 
+export interface CancellationTokenLike {
+  readonly isCancellationRequested: boolean;
+  onCancellationRequested(cb: () => void): { dispose(): void };
+}
+
+export interface ExecuteUserSqlOptions {
+  readOnly: boolean;
+  multiStatement: boolean;
+  maxRows?: number;
+  timeoutMs?: number;
+}
+
+export type ExecuteUserSqlResultEntry =
+  | {
+      kind: "rows";
+      columns: RemoteColumnInfo[];
+      rows: unknown[][];
+      totalRows: number;
+      truncated?: boolean;
+      timeMs: number;
+    }
+  | {
+      kind: "status";
+      command: string;
+      affectedRows: number;
+      insertId?: number | string;
+      changedRows?: number;
+      info?: string;
+      warningCount?: number;
+      timeMs: number;
+    };
+
+export interface ExecuteUserSqlResult {
+  entries: ExecuteUserSqlResultEntry[];
+  totalTimeMs: number;
+}
+
 export interface DataConnectionProviderApiV1 {
   readonly version: 1;
   listConnections?(): Promise<DataSearchSourceConnection[]>;
@@ -213,6 +253,13 @@ export interface DataConnectionProviderApiV1 {
   describeTable(uri: string, table: string): Promise<RemoteQueryResult>;
   countTableRows(uri: string, table: string): Promise<number>;
   runReadOnlyQuery(uri: string, sql: string): Promise<RemoteQueryResult>;
+  executeUserSql?(
+    uri: string,
+    sql: string,
+    opts: ExecuteUserSqlOptions,
+    token?: CancellationTokenLike
+  ): Promise<ExecuteUserSqlResult>;
+  listDatabases?(uri: string): Promise<string[]>;
 }
 
 export type DripGrepDbApi = DataSearchSourceApiV1 & DataConnectionProviderApiV1;
